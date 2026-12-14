@@ -4,6 +4,7 @@ import glob
 import json
 import html
 import smtplib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -22,6 +23,14 @@ RUN_TIME_STR = NOW_KST.strftime("%Y-%m-%d %H:%M KST")
 # GitHub Pages 기본 사이트 주소
 SITE_BASE_URL = "https://kjbaek.github.io/Korea-stock-daily-report/"
 HISTORY_CSV_PATH = "docs/history/sector_history.csv"
+
+# 골든크로스 판별 구간 (단기MA, 장기MA, 라벨) 및 최근 탐색 거래일 수
+GOLDEN_CROSS_PAIRS = [
+    (5, 20, "5-20일"),
+    (20, 60, "20-60일"),
+    (50, 200, "50-200일"),
+]
+GC_LOOKBACK_DAYS = 5  # 당일 포함 최근 5거래일 내 발생 종목 표시
 
 # 주요 지수 정의
 MAJOR_INDICES = [
@@ -94,6 +103,18 @@ def normalize_market(market_raw) -> str:
     if "KONEX" in s or "코넥스" in s:
         return "KONEX"
     return "기타"
+
+
+def parse_signed_int(val) -> int | None:
+    if val is None or pd.isna(val):
+        return None
+    s = str(val).replace(",", "").replace("+", "").replace(" ", "").strip()
+    if not s or s in ("-", "N/A", "nan"):
+        return None
+    try:
+        return int(float(s))
+    except Exception:
+        return None
 
 
 def load_krx_meta() -> tuple[dict, dict]:
@@ -204,6 +225,109 @@ def fetch_naver_basic_meta(code: str) -> dict:
     return meta
 
 
+def fetch_investor_flow(code: str, fallback_close: float | None = None) -> dict:
+    """
+    네이버 모바일 API로 외국인·기관 순매수량(주) 및 추정 순매수액(억원) 조회
+    - 1차: m.stock.naver.com/api/stock/{code}/trend?pageSize=5&page=1
+    - 2차 폴백: finance.naver.com/item/frgn.naver?code={code}
+    """
+    empty = {
+        "외국인_주": None,
+        "기관_주": None,
+        "외국인_억": None,
+        "기관_억": None,
+        "외국인_5D_억": None,
+        "기관_5D_억": None,
+    }
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    # 1차: 네이버 모바일 JSON API
+    try:
+        url = f"https://m.stock.naver.com/api/stock/{code}/trend"
+        r = requests.get(url, params={"pageSize": 5, "page": 1}, headers=headers, timeout=10)
+        if r.status_code == 200:
+            rows = r.json()
+            if isinstance(rows, list) and rows:
+                first = rows[0]
+                f_qty = parse_signed_int(first.get("foreignerPureBuyQuant"))
+                o_qty = parse_signed_int(first.get("organPureBuyQuant"))
+                c_price = parse_signed_int(first.get("closePrice")) or fallback_close
+
+                f_eok = round((f_qty * float(c_price)) / 1e8, 1) if (f_qty is not None and c_price) else None
+                o_eok = round((o_qty * float(c_price)) / 1e8, 1) if (o_qty is not None and c_price) else None
+
+                # 최근 5거래일 누적 추정액(억원)
+                f_5d_eok = 0.0
+                o_5d_eok = 0.0
+                f_valid = o_valid = False
+                for row in rows[:5]:
+                    cp = parse_signed_int(row.get("closePrice")) or fallback_close
+                    fq = parse_signed_int(row.get("foreignerPureBuyQuant"))
+                    oq = parse_signed_int(row.get("organPureBuyQuant"))
+                    if fq is not None and cp:
+                        f_5d_eok += (fq * float(cp)) / 1e8
+                        f_valid = True
+                    if oq is not None and cp:
+                        o_5d_eok += (oq * float(cp)) / 1e8
+                        o_valid = True
+
+                return {
+                    "외국인_주": f_qty,
+                    "기관_주": o_qty,
+                    "외국인_억": f_eok,
+                    "기관_억": o_eok,
+                    "외국인_5D_억": round(f_5d_eok, 1) if f_valid else None,
+                    "기관_5D_억": round(o_5d_eok, 1) if o_valid else None,
+                }
+    except Exception:
+        pass
+
+    # 2차 폴백: 네이버 금융 PC 페이지 테이블 파싱
+    try:
+        url_pc = f"https://finance.naver.com/item/frgn.naver?code={code}"
+        r = requests.get(url_pc, headers=headers, timeout=10)
+        if r.status_code == 200:
+            tables = pd.read_html(r.content.decode("euc-kr", errors="ignore"))
+            for t in tables:
+                if t.shape[1] >= 7 and len(t) >= 2:
+                    t_clean = t.dropna(how="all")
+                    for _, row in t_clean.iterrows():
+                        dt_val = str(row.iloc[0]).strip()
+                        if re.match(r"^\d{4}\.\d{2}\.\d{2}$", dt_val):
+                            cp = parse_signed_int(row.iloc[1]) or fallback_close
+                            o_qty = parse_signed_int(row.iloc[5])
+                            f_qty = parse_signed_int(row.iloc[6])
+                            return {
+                                "외국인_주": f_qty,
+                                "기관_주": o_qty,
+                                "외국인_억": round((f_qty * float(cp)) / 1e8, 1) if (f_qty is not None and cp) else None,
+                                "기관_억": round((o_qty * float(cp)) / 1e8, 1) if (o_qty is not None and cp) else None,
+                                "외국인_5D_억": None,
+                                "기관_5D_억": None,
+                            }
+    except Exception:
+        pass
+
+    return empty
+
+
+def fetch_all_investor_flows(codes: list[str], metrics_cache: dict) -> dict:
+    """병렬 호출로 전체 종목 외국인/기관 수급을 빠르게 조회"""
+    flow_map = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        fut_to_code = {
+            ex.submit(fetch_investor_flow, code, metrics_cache.get(code, {}).get("종가")): code
+            for code in codes
+        }
+        for fut in as_completed(fut_to_code):
+            code = fut_to_code[fut]
+            try:
+                flow_map[code] = fut.result()
+            except Exception:
+                flow_map[code] = {}
+    return flow_map
+
+
 def resolve_ticker(name: str, existing_code, name_map: dict) -> str:
     if pd.notna(existing_code):
         code_str = str(existing_code).strip().split(".")[0]
@@ -220,8 +344,47 @@ def resolve_ticker(name: str, existing_code, name_map: dict) -> str:
     return lookup_naver_code(name_clean)
 
 
+def detect_golden_crosses(close_series: pd.Series) -> list[dict]:
+    """
+    단기/장기 이평선(5-20일, 20-60일, 50-200일) 골든크로스 감지
+    - 당일 포함 최근 GC_LOOKBACK_DAYS(5거래일) 이내 상향 돌파 AND 현재도 단기 > 장기 유지 중인 경우만 추출
+    """
+    hits = []
+    n = len(close_series)
+    for short_w, long_w, label in GOLDEN_CROSS_PAIRS:
+        if n < long_w + 2:
+            continue
+        ma_s = close_series.rolling(short_w).mean()
+        ma_l = close_series.rolling(long_w).mean()
+
+        # 오늘 현재 골든크로스 상태(단기 > 장기)가 유지되고 있어야 유효
+        if pd.isna(ma_s.iloc[-1]) or pd.isna(ma_l.iloc[-1]) or ma_s.iloc[-1] <= ma_l.iloc[-1]:
+            continue
+
+        # 최근 GC_LOOKBACK_DAYS 이내 돌파 시점 탐색 (가장 최근 돌파 우선)
+        max_back = min(GC_LOOKBACK_DAYS, n - long_w)
+        for days_ago in range(0, max_back):
+            idx = n - 1 - days_ago
+            prev_idx = idx - 1
+            if prev_idx < 0:
+                break
+            s_prev, l_prev = ma_s.iloc[prev_idx], ma_l.iloc[prev_idx]
+            s_curr, l_curr = ma_s.iloc[idx], ma_l.iloc[idx]
+            if pd.notna(s_prev) and pd.notna(l_prev) and pd.notna(s_curr) and pd.notna(l_curr):
+                if s_prev <= l_prev and s_curr > l_curr:
+                    hits.append({
+                        "유형": label,
+                        "경과일": days_ago,
+                        "발생일": close_series.index[idx].strftime("%Y-%m-%d"),
+                        "단기MA": round(float(ma_s.iloc[-1]), 1),
+                        "장기MA": round(float(ma_l.iloc[-1]), 1),
+                    })
+                    break
+    return hits
+
+
 def calc_returns_from_series(df: pd.DataFrame, is_index: bool = False) -> dict | None:
-    """OHLCV DataFrame에서 수익률(1D/1W/1M/3M/6M), 거래대금, 기술적 지표 계산"""
+    """OHLCV DataFrame에서 수익률(1D/1W/1M/3M/6M), 거래대금, 기술적 지표, 골든크로스 계산"""
     if df is None or len(df) < 2:
         return None
     df = df.dropna(subset=["Close"]).sort_index()
@@ -283,6 +446,9 @@ def calc_returns_from_series(df: pd.DataFrame, is_index: bool = False) -> dict |
         tv_today = 0.0
         tv_ma20 = 0.0
 
+    # 골든크로스 감지 (5-20일, 20-60일, 50-200일)
+    golden_crosses = detect_golden_crosses(df["Close"])
+
     # 최근 10거래일 업종 순위 추이(Bump Chart) 역산용 스냅샷
     daily_history = {}
     recent_len = min(len(df), 35)
@@ -322,6 +488,7 @@ def calc_returns_from_series(df: pd.DataFrame, is_index: bool = False) -> dict |
         "거래량배수": vol_ratio,
         "거래대금_억": tv_today,
         "평균거래대금_억": tv_ma20,
+        "golden_crosses": golden_crosses,
         "daily_history": daily_history,
     }
 
@@ -402,7 +569,6 @@ def weighted_return(grp: pd.DataFrame, col: str) -> float | None:
 
 
 def calc_marcap_delta(grp: pd.DataFrame, ret_col: str) -> float:
-    """개별 종목 시총과 수익률로 업종 시총 순증감액(억원) 추정"""
     total_delta = 0.0
     for _, r in grp.iterrows():
         m = r.get("시가총액_억")
@@ -415,7 +581,6 @@ def calc_marcap_delta(grp: pd.DataFrame, ret_col: str) -> float:
 
 
 def calc_momentum_score(r1d, r1w, r1m, tv_ratio) -> float:
-    """주도 업종 종합 모멘텀 점수 (시총가중 1D/1W/1M + 거래대금 유입 가산)"""
     v1d = float(r1d) if pd.notna(r1d) else 0.0
     v1w = float(r1w) if pd.notna(r1w) else 0.0
     v1m = float(r1m) if pd.notna(r1m) else 0.0
@@ -442,11 +607,6 @@ def build_and_update_sector_history(
     sector_df: pd.DataFrame,
     market_date: str,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    1) 최근 10거래일 업종 순위를 OHLCV에서 역산해 첫 실행부터 범프 차트 및 전일/주간 순위 등락 확보
-    2) docs/history/sector_history.csv에 누적 저장하여 장기 이력 유지
-    """
-    # 사용 가능한 최근 거래일 목록 추출
     date_counts = {}
     for m in metrics_cache.values():
         for d_str in m.get("daily_history", {}).keys():
@@ -500,7 +660,6 @@ def build_and_update_sector_history(
             ddf["순위"] = ddf.index + 1
             backfill_rows.append(ddf)
 
-    # 오늘 스냅샷
     today_snap = sector_df[[
         "업종구분", "주도순위", "주도점수", "시총가중_1D%", "시총가중_1W%",
         "시총가중_1M%", "합산시총_억", "거래대금_억", "거래대금배수",
@@ -508,7 +667,6 @@ def build_and_update_sector_history(
     today_snap.rename(columns={"주도순위": "순위"}, inplace=True)
     today_snap["날짜"] = market_date
 
-    # 기존 CSV와 병합
     frames = []
     if os.path.exists(HISTORY_CSV_PATH):
         try:
@@ -522,17 +680,14 @@ def build_and_update_sector_history(
     frames.append(today_snap)
 
     hist_df = pd.concat(frames, ignore_index=True)
-    # 동일 (날짜, 업종구분)은 최신 계산값(뒤쪽) 유지
     hist_df = hist_df.drop_duplicates(subset=["날짜", "업종구분"], keep="last")
     hist_df = hist_df.sort_values(["날짜", "순위"]).reset_index(drop=True)
 
-    # 파일 저장 (최근 180거래일 유지)
     keep_dates = sorted(hist_df["날짜"].unique())[-180:]
     hist_df = hist_df[hist_df["날짜"].isin(keep_dates)].copy()
     os.makedirs(os.path.dirname(HISTORY_CSV_PATH), exist_ok=True)
     hist_df.to_csv(HISTORY_CSV_PATH, index=False, encoding="utf-8-sig")
 
-    # 전일 및 1주 전(5거래일 전) 순위 대비 등락 계산
     all_dates = sorted(hist_df["날짜"].unique())
     prev_1d_map = {}
     prev_1w_map = {}
@@ -604,6 +759,19 @@ def fmt_marcap_delta(eok_val) -> str:
     return f"{sign}{int(round(aval)):,}억"
 
 
+def fmt_flow_eok(val) -> str:
+    """외국인·기관 순매수 추정액(억원) 표기"""
+    if pd.isna(val) or val is None:
+        return "-"
+    v = float(val)
+    if abs(v) < 0.05:
+        return "0.0"
+    sign = "+" if v > 0 else ""
+    if abs(v) >= 100.0:
+        return f"{sign}{v:,.0f}"
+    return f"{sign}{v:,.1f}"
+
+
 def fmt_rank_delta(delta) -> str:
     if pd.isna(delta) or delta is None:
         return '<span style="color:#94a3b8;">-</span>'
@@ -636,13 +804,56 @@ def quad_badge_html(q: str) -> str:
     return f'<span style="display:inline-block;font-size:11px;font-weight:700;padding:2px 6px;border-radius:4px;{st}">{html.escape(q)}</span>'
 
 
+def gc_type_badge(gc_type: str) -> str:
+    styles = {
+        "5-20일": "background:#fef3c7;color:#92400e;",
+        "20-60일": "background:#dbeafe;color:#1e40af;",
+        "50-200일": "background:#fee2e2;color:#991b1b;",
+    }
+    st = styles.get(gc_type, "background:#f1f5f9;color:#334155;")
+    return f'<span style="display:inline-block;font-size:11px;font-weight:700;padding:2px 6px;border-radius:4px;{st}">{html.escape(gc_type)}</span>'
+
+
+def gc_timing_badge(days_ago: int) -> str:
+    if days_ago == 0:
+        return '<span style="display:inline-block;font-size:11px;font-weight:700;padding:2px 6px;border-radius:4px;background:#dc2626;color:#ffffff;">당일</span>'
+    return f'<span style="display:inline-block;font-size:11px;font-weight:600;padding:2px 6px;border-radius:4px;background:#e2e8f0;color:#334155;">{days_ago}일전</span>'
+
+
 def safe_data_val(val, fallback: float = -999999.0) -> str:
     if pd.isna(val) or val is None:
         return str(fallback)
     return str(val)
 
 
-def compute_summary_datasets(df: pd.DataFrame, sector_df: pd.DataFrame) -> dict:
+def collect_golden_cross_rows(df: pd.DataFrame, metrics_cache: dict) -> list[dict]:
+    """중복 종목 제외 후 골든크로스(5-20, 20-60, 50-200) 발생 종목 리스트 생성"""
+    unique_df = df.drop_duplicates(subset=["종목코드"])
+    type_order = {"50-200일": 0, "20-60일": 1, "5-20일": 2}
+    rows = []
+    for _, r in unique_df.iterrows():
+        code = str(r.get("종목코드", "")).strip()
+        hits = metrics_cache.get(code, {}).get("golden_crosses", [])
+        for h in hits:
+            rows.append({
+                "유형": h["유형"],
+                "유형순서": type_order.get(h["유형"], 9),
+                "경과일": h["경과일"],
+                "발생일": h["발생일"],
+                "업종구분": r["업종구분"],
+                "기업명": r["기업명"],
+                "종목코드": code,
+                "종가": r.get("종가"),
+                "1D%": r.get("1D%"),
+                "외국인_억": r.get("외국인_억"),
+                "기관_억": r.get("기관_억"),
+            })
+    # 정렬: 당일 발생 우선 -> 장기 크로스(50-200 > 20-60 > 5-20) -> 1D% 높은 순
+    rows.sort(key=lambda x: (x["경과일"], x["유형순서"], -(x["1D%"] if pd.notna(x["1D%"]) else -999)))
+    return rows
+
+
+def compute_summary_datasets(df: pd.DataFrame, sector_df: pd.DataFrame, metrics_cache: dict) -> dict:
     leading_sectors = sector_df.sort_values("주도순위", ascending=True).head(6)
     rank_climbers = sector_df.dropna(subset=["전일순위변동"]).sort_values("전일순위변동", ascending=False).head(5)
     top_sectors = sector_df.sort_values("시총가중_1D%", ascending=False).head(5)
@@ -650,6 +861,7 @@ def compute_summary_datasets(df: pd.DataFrame, sector_df: pd.DataFrame) -> dict:
     unique_df = df.drop_duplicates(subset=["종목코드"]).dropna(subset=["1D%"])
     top_movers = unique_df.sort_values("1D%", ascending=False).head(7)
     vol_surge = unique_df.dropna(subset=["거래량배수"]).sort_values("거래량배수", ascending=False).head(5)
+    golden_crosses = collect_golden_cross_rows(df, metrics_cache)
     return {
         "unique_count": len(unique_df),
         "leading_sectors": leading_sectors,
@@ -658,11 +870,11 @@ def compute_summary_datasets(df: pd.DataFrame, sector_df: pd.DataFrame) -> dict:
         "bot_sectors": bot_sectors,
         "top_movers": top_movers,
         "vol_surge": vol_surge,
+        "golden_crosses": golden_crosses,
     }
 
 
 def build_plotly_payloads(df: pd.DataFrame, sector_df: pd.DataFrame, hist_df: pd.DataFrame) -> dict:
-    """웹 리포트 인터랙티브 그래픽 3종(Treemap, 4분면 버블, 순위 범프 차트)용 JSON 생성"""
     # 1) 시총 히트맵 (Treemap)
     tm_ids = ["전체시장"]
     tm_labels = ["추적 종목 전체"]
@@ -739,7 +951,7 @@ def build_plotly_payloads(df: pd.DataFrame, sector_df: pd.DataFrame, hist_df: pd
         ],
     }
 
-    # 3) 업종 순위 추이 범프 차트 (최근 10거래일, 현재 상위 10개 주도 업종)
+    # 3) 업종 순위 추이 범프 차트
     recent_dates = sorted(hist_df["날짜"].unique())[-10:]
     top10_secs = sector_df.sort_values("주도순위").head(10)["업종구분"].tolist()
     bump_traces = []
@@ -748,7 +960,7 @@ def build_plotly_payloads(df: pd.DataFrame, sector_df: pd.DataFrame, hist_df: pd
         y_ranks = [int(sub.loc[d, "순위"]) if d in sub.index else None for d in recent_dates]
         bump_traces.append({
             "name": sec,
-            "x": [d[5:] for d in recent_dates],  # MM-DD 표기
+            "x": [d[5:] for d in recent_dates],
             "y": y_ranks,
         })
 
@@ -802,7 +1014,6 @@ def render_indices_table_html(indices_list: list[dict], for_email: bool = False)
 
 
 def render_leading_block_html(summary: dict, for_email: bool = False) -> str:
-    """주도 업종 TOP 6 (순위 등락 + 시총 증감 + 거래대금 유입 + 확산도) 표 생성"""
     rows = []
     max_tv_ratio = max([float(r["거래대금배수"]) for _, r in summary["leading_sectors"].iterrows() if pd.notna(r["거래대금배수"])] + [1.5])
     for _, r in summary["leading_sectors"].iterrows():
@@ -847,6 +1058,65 @@ def render_leading_block_html(summary: dict, for_email: bool = False) -> str:
       </table>
     </div>
     """
+
+
+def render_golden_cross_block_html(gc_rows: list[dict], for_email: bool = False) -> str:
+    """골든크로스(5-20일, 20-60일, 50-200일) 발생 종목 요약 표"""
+    if not gc_rows:
+        return """
+        <div class="summary-box" style="margin-bottom:16px;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:14px;">
+          <h3 style="color:#b45309;margin:0 0 6px 0;font-size:15px;">✨ 골든크로스 발생 종목 (5-20일 · 20-60일 · 50-200일 / 최근 5거래일)</h3>
+          <p style="margin:0;font-size:13px;color:#78716c;">최근 5거래일 내 골든크로스 발생(유지) 종목이 없습니다.</p>
+        </div>"""
+
+    # 유형별 건수 요약
+    cnt_5_20 = sum(1 for x in gc_rows if x["유형"] == "5-20일")
+    cnt_20_60 = sum(1 for x in gc_rows if x["유형"] == "20-60일")
+    cnt_50_200 = sum(1 for x in gc_rows if x["유형"] == "50-200일")
+
+    tr_list = []
+    for r in gc_rows:
+        code = html.escape(str(r.get("종목코드", "")))
+        naver_url = f"https://finance.naver.com/item/main.naver?code={code}" if code else "#"
+        name_html = (
+            f"<strong>{html.escape(str(r['기업명']))}</strong>"
+            if for_email
+            else f'<a href="{naver_url}" target="_blank" rel="noopener">{html.escape(str(r["기업명"]))}</a>'
+        )
+        tr_list.append(
+            f"<tr>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:center;'>{gc_type_badge(r['유형'])}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:center;'>{gc_timing_badge(r['경과일'])}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{html.escape(str(r['업종구분']))}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{name_html}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;'>{fmt_num(r.get('종가'), '원')}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;color:{pct_color(r.get('1D%'))};'>{fmt_pct(r.get('1D%'))}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r.get('외국인_억'))};'>{fmt_flow_eok(r.get('외국인_억'))}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r.get('기관_억'))};'>{fmt_flow_eok(r.get('기관_억'))}</td>"
+            f"</tr>"
+        )
+
+    return f"""
+    <div class="summary-box" style="margin-bottom:16px;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:14px;overflow-x:auto;">
+      <h3 style="color:#b45309;margin:0 0 8px 0;font-size:15px;">
+        ✨ 골든크로스 발생 종목 (최근 5거래일 · 총 {len(gc_rows)}건 | 5-20일: {cnt_5_20}, 20-60일: {cnt_20_60}, 50-200일: {cnt_50_200})
+      </h3>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;background:#ffffff;">
+        <thead>
+          <tr style="background:#fef3c7;color:#78350f;">
+            <th style="padding:7px 8px;text-align:center;">구간</th>
+            <th style="padding:7px 8px;text-align:center;">시점</th>
+            <th style="padding:7px 8px;text-align:left;">업종</th>
+            <th style="padding:7px 8px;text-align:left;">종목명</th>
+            <th style="padding:7px 8px;text-align:right;">종가</th>
+            <th style="padding:7px 8px;text-align:right;">1D</th>
+            <th style="padding:7px 8px;text-align:right;">외국인(억)</th>
+            <th style="padding:7px 8px;text-align:right;">기관(억)</th>
+          </tr>
+        </thead>
+        <tbody>{"".join(tr_list)}</tbody>
+      </table>
+    </div>"""
 
 
 def render_summary_tables_html(summary: dict, for_email: bool = False) -> str:
@@ -983,6 +1253,11 @@ def build_full_html(
         mkt = str(r.get("시장구분", "기타"))
         mkt_cls = "mkt-kospi" if mkt == "KOSPI" else ("mkt-kosdaq" if mkt == "KOSDAQ" else "mkt-etc")
 
+        f_eok = r.get("외국인_억")
+        o_eok = r.get("기관_억")
+        f_tip = f"당일: {fmt_num(r.get('외국인_주'), '주')} | 5일누적: {fmt_flow_eok(r.get('외국인_5D_억'))}억"
+        o_tip = f"당일: {fmt_num(r.get('기관_주'), '주')} | 5일누적: {fmt_flow_eok(r.get('기관_5D_억'))}억"
+
         stock_rows.append(
             f"""<tr class="{tr_cls}" data-sector="{html.escape(str(r['업종구분']))}" data-market="{html.escape(mkt)}" data-leader="{'1' if is_leader else '0'}">
                 <td>{html.escape(str(r['업종구분']))}</td>
@@ -995,6 +1270,8 @@ def build_full_html(
                 <td style="text-align:right;color:{pct_color(r.get('1M%'))}" data-val="{safe_data_val(r.get('1M%'))}">{fmt_pct(r.get('1M%'))}</td>
                 <td style="text-align:right;color:{pct_color(r.get('3M%'))}" data-val="{safe_data_val(r.get('3M%'))}">{fmt_pct(r.get('3M%'))}</td>
                 <td style="text-align:right;color:{pct_color(r.get('6M%'))}" data-val="{safe_data_val(r.get('6M%'))}">{fmt_pct(r.get('6M%'))}</td>
+                <td style="text-align:right;font-weight:600;color:{pct_color(f_eok)}" title="{html.escape(f_tip)}" data-val="{safe_data_val(f_eok)}">{fmt_flow_eok(f_eok)}</td>
+                <td style="text-align:right;font-weight:600;color:{pct_color(o_eok)}" title="{html.escape(o_tip)}" data-val="{safe_data_val(o_eok)}">{fmt_flow_eok(o_eok)}</td>
                 <td style="text-align:right;color:{pct_color(r.get('MA20이격%'))}" data-val="{safe_data_val(r.get('MA20이격%'))}">{fmt_pct(r.get('MA20이격%'))}</td>
                 <td style="text-align:right;color:{pct_color(r.get('52주고점대비%'))}" data-val="{safe_data_val(r.get('52주고점대비%'))}">{fmt_pct(r.get('52주고점대비%'))}</td>
                 <td style="text-align:right;" data-val="{safe_data_val(r.get('거래량배수'), -1.0)}">{fmt_vol(r.get('거래량배수'))}</td>
@@ -1003,6 +1280,7 @@ def build_full_html(
 
     indices_html_block = render_indices_table_html(indices_list, for_email=False)
     leading_html_block = render_leading_block_html(summary, for_email=False)
+    gc_html_block = render_golden_cross_block_html(summary["golden_crosses"], for_email=False)
     summary_html_block = render_summary_tables_html(summary, for_email=False)
     kospi_cnt = int((df["시장구분"] == "KOSPI").sum())
     kosdaq_cnt = int((df["시장구분"] == "KOSDAQ").sum())
@@ -1017,7 +1295,7 @@ def build_full_html(
 <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; margin: 0; background: #f3f6fa; color: #1f2937; }}
-  .container {{ max-width: 1380px; margin: 0 auto; padding: 20px; }}
+  .container {{ max-width: 1420px; margin: 0 auto; padding: 20px; }}
   .header {{ background: #1b365d; color: #fff; padding: 24px; border-radius: 12px; margin-bottom: 20px; }}
   .header h1 {{ margin: 0 0 8px 0; font-size: 22px; }}
   .header p {{ margin: 0; font-size: 13px; color: #cbd5e1; }}
@@ -1071,9 +1349,10 @@ def build_full_html(
   </div>
 
   <div class="card">
-    <h2>2. 오늘의 주도 업종 & 시황 핵심 요약</h2>
-    <div class="sub-note">주도 순위 = 시총가중 수익률(1D·1W·1M) + 거래대금 유입 배수 종합 모멘텀 점수 기준</div>
+    <h2>2. 오늘의 주도 업종 · 골든크로스 & 시황 핵심 요약</h2>
+    <div class="sub-note">주도 순위 = 시총가중 수익률(1D·1W·1M) + 거래대금 유입 배수 | 골든크로스 = 최근 5거래일 내 상향 돌파(현재 유지 중)</div>
     {leading_html_block}
+    {gc_html_block}
     {summary_html_block}
   </div>
 
@@ -1137,7 +1416,8 @@ def build_full_html(
   </div>
 
   <div class="card">
-    <h2>5. 전체 업종·종목 상세 데이터 (헤더 클릭 시 정렬)</h2>
+    <h2>5. 전체 업종·종목 상세 데이터 (헤더 클릭 시 정렬 · 외국인/기관은 당일 순매수 추정액 억원)</h2>
+    <div class="sub-note">외국인·기관 수급 수치에 마우스를 올리면 당일 순매수 주수 및 최근 5거래일 누적 추정액(억원)을 확인할 수 있습니다.</div>
     <div class="controls">
       <div class="mkt-tabs" id="marketTabs">
         <button type="button" class="mkt-btn active" onclick="setMarketFilter('ALL', this)">전체 ({len(df)})</button>
@@ -1165,9 +1445,11 @@ def build_full_html(
           <th onclick="sortTableById('stockTable', 7, false)">1M ⇅</th>
           <th onclick="sortTableById('stockTable', 8, false)">3M ⇅</th>
           <th onclick="sortTableById('stockTable', 9, false)">6M ⇅</th>
-          <th onclick="sortTableById('stockTable', 10, false)">MA20이격 ⇅</th>
-          <th onclick="sortTableById('stockTable', 11, false)">52주고점 ⇅</th>
-          <th onclick="sortTableById('stockTable', 12, false)">거래량배수 ⇅</th>
+          <th onclick="sortTableById('stockTable', 10, false)">외국인(억) ⇅</th>
+          <th onclick="sortTableById('stockTable', 11, false)">기관(억) ⇅</th>
+          <th onclick="sortTableById('stockTable', 12, false)">MA20이격 ⇅</th>
+          <th onclick="sortTableById('stockTable', 13, false)">52주고점 ⇅</th>
+          <th onclick="sortTableById('stockTable', 14, false)">거래량배수 ⇅</th>
         </tr>
       </thead>
       <tbody>
@@ -1180,7 +1462,6 @@ def build_full_html(
 <script>
 const CHART_DATA = {payload_json};
 
-// ① Treemap 렌더링
 function renderTreemap(mode) {{
   const tm = CHART_DATA.treemap;
   const colorArr = mode === "1w" ? tm.c_1w : (mode === "1m" ? tm.c_1m : tm.c_1d);
@@ -1215,7 +1496,6 @@ function updateTreemap(mode, btn) {{
   renderTreemap(mode);
 }}
 
-// ② 4분면 버블 차트 렌더링
 function renderBubble() {{
   const b = CHART_DATA.bubble;
   const trace = {{
@@ -1252,7 +1532,6 @@ function renderBubble() {{
   }}, {{ responsive: true, displayModeBar: false }});
 }}
 
-// ③ 순위 추이 범프 차트 렌더링
 function renderBump() {{
   const traces = CHART_DATA.bump.map(tr => ({{
     type: "scatter",
@@ -1276,7 +1555,6 @@ renderTreemap("1d");
 renderBubble();
 renderBump();
 
-// 시장·업종 필터 & 테이블 정렬
 let currentMarket = "ALL";
 
 function setMarketFilter(mkt, btn) {{
@@ -1377,6 +1655,7 @@ def build_email_html(summary: dict, indices_list: list[dict], market_date: str, 
 
     indices_email_block = render_indices_table_html(indices_list, for_email=True)
     leading_email_block = render_leading_block_html(summary, for_email=True)
+    gc_email_block = render_golden_cross_block_html(summary["golden_crosses"], for_email=True)
     summary_email_block = render_summary_tables_html(summary, for_email=True)
 
     return f"""<html><body style="font-family:'Malgun Gothic',sans-serif;color:#1f2937;line-height:1.5;">
@@ -1388,8 +1667,9 @@ def build_email_html(summary: dict, indices_list: list[dict], market_date: str, 
       {indices_email_block}
       <h3 style="color:#1b365d;margin-top:22px;margin-bottom:8px;">■ 오늘의 주도 업종 TOP 6 (순위 등락 · 시총 증감 · 거래대금 유입)</h3>
       {leading_email_block}
+      {gc_email_block}
       {summary_email_block}
-      <p style="font-size:12px;color:#9ca3af;margin-top:24px;">※ 첨부된 HTML 파일 또는 상단 링크({SITE_BASE_URL})에서 시총 히트맵, 로테이션 4분면, 순위 추이 차트와 KOSPI/KOSDAQ 필터를 이용할 수 있습니다.</p>
+      <p style="font-size:12px;color:#9ca3af;margin-top:24px;">※ 첨부된 HTML 파일 또는 상단 링크({SITE_BASE_URL})에서 시총 히트맵, 로테이션 4분면, 순위 추이 차트와 외국인/기관 수급 정렬을 이용할 수 있습니다.</p>
     </div></body></html>"""
 
 
@@ -1436,7 +1716,8 @@ def main():
         for _, row in df.iterrows()
     ]
 
-    start_date = (NOW_KST - timedelta(days=400)).strftime("%Y-%m-%d")
+    # 200일 이동평균(MA200) 및 골든크로스 탐색을 위해 420일치 조회
+    start_date = (NOW_KST - timedelta(days=420)).strftime("%Y-%m-%d")
     unique_codes = [c for c in df["종목코드"].unique() if c]
 
     # 주요 지수 6종 조회
@@ -1457,11 +1738,17 @@ def main():
                 "marcap_eok": meta.get("marcap_eok") if meta.get("marcap_eok") is not None else fallback_meta["marcap_eok"],
             }
 
+    # 외국인·기관 순매수 데이터 병렬 조회
+    investor_flows = fetch_all_investor_flows(unique_codes, metrics_cache)
+
     for col in [
         "기준일", "종가", "1D%", "1W%", "1M%", "3M%", "6M%",
         "MA20이격%", "52주고점대비%", "거래량배수", "거래대금_억", "평균거래대금_억",
     ]:
         df[col] = df["종목코드"].map(lambda c: metrics_cache.get(c, {}).get(col))
+
+    for col in ["외국인_주", "기관_주", "외국인_억", "기관_억", "외국인_5D_억", "기관_5D_억"]:
+        df[col] = df["종목코드"].map(lambda c: investor_flows.get(c, {}).get(col))
 
     df["시장구분"] = df["종목코드"].map(lambda c: code_meta.get(c, {}).get("market", "기타"))
     df["시가총액_억"] = df["종목코드"].map(lambda c: code_meta.get(c, {}).get("marcap_eok"))
@@ -1474,7 +1761,7 @@ def main():
         print(f"[INFO] KRX 휴장일 감지 (오늘: {TODAY_STR}, 최근 거래일: {market_date}) — 자동 발송을 건너뜁니다.")
         return
 
-    # 업종별 집계 (시총 가중, 시총 증감, 거래대금 비중/배수, 상승 확산도, RS, 주도 점수)
+    # 업종별 집계
     sector_records = []
     for sec, grp in df.groupby("업종구분", sort=False):
         leaders = grp[grp["대장주여부"].fillna("").str.strip() == "대장"]
@@ -1532,8 +1819,8 @@ def main():
     # 히스토리 CSV 누적 및 전일/주간 순위 변동 계산
     sector_df, hist_df = build_and_update_sector_history(df, metrics_cache, sector_df, market_date)
 
-    # 공통 요약 & Plotly 그래픽 데이터 생성
-    summary = compute_summary_datasets(df, sector_df)
+    # 공통 요약(골든크로스 포함) & Plotly 그래픽 데이터 생성
+    summary = compute_summary_datasets(df, sector_df, metrics_cache)
     plotly_payloads = build_plotly_payloads(df, sector_df, hist_df)
 
     # HTML 저장 (GitHub Pages용)
