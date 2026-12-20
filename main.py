@@ -1519,6 +1519,38 @@ def build_full_html(
         {"".join(sector_rows)}
       </tbody>
     </table>
+    <details class="guide-details" open>
+      <summary>📘 업종 국면 해설 &amp; 표 지표 기반 실전 투자 가이드</summary>
+      <div class="guide-grid">
+        <div class="guide-item">
+          <h4>1. 4가지 국면 판별 기준 (가중 1M · 1W)</h4>
+          <ul>
+            <li><span style="display:inline-block;font-size:11px;font-weight:700;padding:1px 5px;border-radius:4px;background:#fee2e2;color:#b91c1c;">주도강세</span> <strong>1M ≥ 0% &amp; 1W ≥ 0%</strong>: 중기 상승 추세와 단기 탄력이 모두 살아있는 시장 주도 구간</li>
+            <li><span style="display:inline-block;font-size:11px;font-weight:700;padding:1px 5px;border-radius:4px;background:#fef3c7;color:#b45309;">순환매초기</span> <strong>1M &lt; 0% &amp; 1W ≥ 0%</strong>: 중기 소외 후 최근 1주일간 자금이 유입되며 반등이 시작되는 전환 구간</li>
+            <li><span style="display:inline-block;font-size:11px;font-weight:700;padding:1px 5px;border-radius:4px;background:#e0e7ff;color:#3730a3;">눌림목</span> <strong>1M ≥ 0% &amp; 1W &lt; 0%</strong>: 중기 강세 추세는 유지되나 단기 차익실현·숨고르기가 진행 중인 구간</li>
+            <li><span style="display:inline-block;font-size:11px;font-weight:700;padding:1px 5px;border-radius:4px;background:#f1f5f9;color:#475569;">약세소외</span> <strong>1M &lt; 0% &amp; 1W &lt; 0%</strong>: 중·단기 추세가 모두 약세권으로 시장 관심에서 벗어난 구간</li>
+          </ul>
+        </div>
+        <div class="guide-item">
+          <h4>2. 국면별 실전 투자 가이드</h4>
+          <ul>
+            <li><strong style="color:#b91c1c;">주도강세</strong>: <strong>RS(1M) &gt; 0% + 상승확산 60%+</strong>면 건강한 주도주 → 업종 클릭 후 <strong>대장주·외인/기관 동반 순매수</strong> 종목 중심 대응 (유입배수 2.5x+ 과열·확산 둔화 시 분할 익절)</li>
+            <li><strong style="color:#3730a3;">눌림목</strong>: <strong>유입배수 1.0x 이하</strong>(거래 감소 조정) + <strong>RS(1M) 플러스</strong> 유지 시 재진입 기회 → 업종 팝업에서 <strong>MA20 이격 0~5% + 수급 방어 종목</strong> 선별 (대량 거래 하락은 이탈 주의)</li>
+            <li><strong style="color:#b45309;">순환매초기</strong>: <strong>전일비/주간비 ▲5+</strong> 급등과 <strong>유입배수 1.3x+ · 상승확산 50%+</strong>가 동시 출현하면 자금 이동 신호 → <strong>5-20일 골든크로스</strong> 종목 위주 탐색 매수</li>
+            <li><strong style="color:#475569;">약세소외</strong>: <strong>RS(1M) &lt; 0% · 상승확산 30% 미만</strong> 지속 시 신규 진입 보류, 반등 시 주도·순환매 업종으로 교체 검토</li>
+          </ul>
+        </div>
+        <div class="guide-item">
+          <h4>3. 표 핵심 보조 지표 활용법</h4>
+          <ul>
+            <li><strong>RS(1M)</strong>: 업종 1M 수익률 − 코스피 1M 수익률. <strong>플러스(+)</strong>일수록 지수를 이기는 강한 업종</li>
+            <li><strong>유입배수</strong>: 최근 20일 평균 거래대금 대비 당일 배수. <strong>1.3x 이상</strong>이면 시장 관심 집중</li>
+            <li><strong>상승확산</strong>: 업종 내 상승 종목 비율. <strong>60% 이상</strong>이면 대장주 단독 상승이 아닌 업종 전반 동반 강세</li>
+            <li><strong>시총증감(1D)</strong>: 업종 전체 시가총액 순증감. 실제 대형 자금의 유입·이탈 규모 확인</li>
+          </ul>
+        </div>
+      </div>
+    </details>
   </div>
 
   <div class="card">
