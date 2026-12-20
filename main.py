@@ -24,6 +24,9 @@ RUN_TIME_STR = NOW_KST.strftime("%Y-%m-%d %H:%M KST")
 SITE_BASE_URL = "https://kjbaek.github.io/Korea-stock-daily-report/"
 HISTORY_CSV_PATH = "docs/history/sector_history.csv"
 
+# 업종 순위 추이(범프 차트) OHLCV 역산 거래일 수 (약 3개월 = 65거래일)
+HISTORY_BACKFILL_DAYS = 65
+
 # 골든크로스 판별 구간 (단기MA, 장기MA, 라벨) 및 최근 탐색 거래일 수
 GOLDEN_CROSS_PAIRS = [
     (5, 20, "5-20일"),
@@ -226,11 +229,7 @@ def fetch_naver_basic_meta(code: str) -> dict:
 
 
 def fetch_investor_flow(code: str, fallback_close: float | None = None) -> dict:
-    """
-    네이버 모바일 API로 외국인·기관 순매수량(주) 및 추정 순매수액(억원) 조회
-    - 1차: m.stock.naver.com/api/stock/{code}/trend?pageSize=5&page=1
-    - 2차 폴백: finance.naver.com/item/frgn.naver?code={code}
-    """
+    """네이버 모바일 API(1차) 및 PC 수급 페이지(2차 폴백)로 외국인·기관 순매수 조회"""
     empty = {
         "외국인_주": None,
         "기관_주": None,
@@ -241,7 +240,6 @@ def fetch_investor_flow(code: str, fallback_close: float | None = None) -> dict:
     }
     headers = {"User-Agent": "Mozilla/5.0"}
 
-    # 1차: 네이버 모바일 JSON API
     try:
         url = f"https://m.stock.naver.com/api/stock/{code}/trend"
         r = requests.get(url, params={"pageSize": 5, "page": 1}, headers=headers, timeout=10)
@@ -256,7 +254,6 @@ def fetch_investor_flow(code: str, fallback_close: float | None = None) -> dict:
                 f_eok = round((f_qty * float(c_price)) / 1e8, 1) if (f_qty is not None and c_price) else None
                 o_eok = round((o_qty * float(c_price)) / 1e8, 1) if (o_qty is not None and c_price) else None
 
-                # 최근 5거래일 누적 추정액(억원)
                 f_5d_eok = 0.0
                 o_5d_eok = 0.0
                 f_valid = o_valid = False
@@ -282,7 +279,6 @@ def fetch_investor_flow(code: str, fallback_close: float | None = None) -> dict:
     except Exception:
         pass
 
-    # 2차 폴백: 네이버 금융 PC 페이지 테이블 파싱
     try:
         url_pc = f"https://finance.naver.com/item/frgn.naver?code={code}"
         r = requests.get(url_pc, headers=headers, timeout=10)
@@ -312,7 +308,6 @@ def fetch_investor_flow(code: str, fallback_close: float | None = None) -> dict:
 
 
 def fetch_all_investor_flows(codes: list[str], metrics_cache: dict) -> dict:
-    """병렬 호출로 전체 종목 외국인/기관 수급을 빠르게 조회"""
     flow_map = {}
     with ThreadPoolExecutor(max_workers=8) as ex:
         fut_to_code = {
@@ -345,10 +340,7 @@ def resolve_ticker(name: str, existing_code, name_map: dict) -> str:
 
 
 def detect_golden_crosses(close_series: pd.Series) -> list[dict]:
-    """
-    단기/장기 이평선(5-20일, 20-60일, 50-200일) 골든크로스 감지
-    - 당일 포함 최근 GC_LOOKBACK_DAYS(5거래일) 이내 상향 돌파 AND 현재도 단기 > 장기 유지 중인 경우만 추출
-    """
+    """단기/장기 이평선(5-20일, 20-60일, 50-200일) 골든크로스 감지"""
     hits = []
     n = len(close_series)
     for short_w, long_w, label in GOLDEN_CROSS_PAIRS:
@@ -357,11 +349,9 @@ def detect_golden_crosses(close_series: pd.Series) -> list[dict]:
         ma_s = close_series.rolling(short_w).mean()
         ma_l = close_series.rolling(long_w).mean()
 
-        # 오늘 현재 골든크로스 상태(단기 > 장기)가 유지되고 있어야 유효
         if pd.isna(ma_s.iloc[-1]) or pd.isna(ma_l.iloc[-1]) or ma_s.iloc[-1] <= ma_l.iloc[-1]:
             continue
 
-        # 최근 GC_LOOKBACK_DAYS 이내 돌파 시점 탐색 (가장 최근 돌파 우선)
         max_back = min(GC_LOOKBACK_DAYS, n - long_w)
         for days_ago in range(0, max_back):
             idx = n - 1 - days_ago
@@ -384,7 +374,7 @@ def detect_golden_crosses(close_series: pd.Series) -> list[dict]:
 
 
 def calc_returns_from_series(df: pd.DataFrame, is_index: bool = False) -> dict | None:
-    """OHLCV DataFrame에서 수익률(1D/1W/1M/3M/6M), 거래대금, 기술적 지표, 골든크로스 계산"""
+    """OHLCV DataFrame에서 수익률(1D/1W/1M/3M/6M), 거래대금, 기술적 지표, 골든크로스, 최근 65거래일 이력 계산"""
     if df is None or len(df) < 2:
         return None
     df = df.dropna(subset=["Close"]).sort_index()
@@ -437,43 +427,44 @@ def calc_returns_from_series(df: pd.DataFrame, is_index: bool = False) -> dict |
     )
     vol_ratio = round(vol_today / vol_ma20, 2) if vol_ma20 > 0 else None
 
-    # 거래대금(억원) 계산
+    # 거래대금(억원) 벡터화 계산
     if "Volume" in df.columns:
         tv_series = (df["Close"] * df["Volume"]) / 1e8
         tv_today = round(float(tv_series.iloc[-1]), 1)
-        tv_ma20 = round(float(tv_series.iloc[-21:-1].mean()), 1) if len(tv_series) >= 21 else round(float(tv_series.mean()), 1)
+        tv_ma20_series = tv_series.rolling(20, min_periods=1).mean().shift(1).fillna(tv_series.mean())
+        tv_ma20 = round(float(tv_ma20_series.iloc[-1]), 1)
     else:
+        tv_series = pd.Series(0.0, index=df.index)
+        tv_ma20_series = pd.Series(0.0, index=df.index)
         tv_today = 0.0
         tv_ma20 = 0.0
 
     # 골든크로스 감지 (5-20일, 20-60일, 50-200일)
     golden_crosses = detect_golden_crosses(df["Close"])
 
-    # 최근 10거래일 업종 순위 추이(Bump Chart) 역산용 스냅샷
-    daily_history = {}
-    recent_len = min(len(df), 35)
-    sub = df.tail(recent_len)
-    closes = sub["Close"].values
-    vols = sub["Volume"].values if "Volume" in sub.columns else [0.0] * len(sub)
-    dates = [d.strftime("%Y-%m-%d") for d in sub.index]
-    for i in range(max(1, len(sub) - 10), len(sub)):
-        c_i = float(closes[i])
-        r1 = ((c_i / float(closes[i - 1]) - 1.0) * 100.0) if i >= 1 and closes[i - 1] > 0 else 0.0
-        r5 = ((c_i / float(closes[i - 5]) - 1.0) * 100.0) if i >= 5 and closes[i - 5] > 0 else r1
-        r20 = ((c_i / float(closes[i - 20]) - 1.0) * 100.0) if i >= 20 and closes[i - 20] > 0 else r5
-        tv_i = (c_i * float(vols[i])) / 1e8
-        if i >= 20:
-            tv_prev = [(float(closes[k]) * float(vols[k])) / 1e8 for k in range(i - 20, i)]
-            tv_avg_i = sum(tv_prev) / len(tv_prev) if tv_prev else 0.0
-        else:
-            tv_avg_i = tv_ma20
-        daily_history[dates[i]] = {
-            "1D%": r1,
-            "1W%": r5,
-            "1M%": r20,
-            "tv": tv_i,
-            "tv_avg": tv_avg_i,
+    # 최근 HISTORY_BACKFILL_DAYS(65거래일, 약 3개월) 업종 순위 추이 역산용 스냅샷 (벡터화)
+    r1_s = (df["Close"].pct_change(1) * 100.0).fillna(0.0)
+    r5_s = (df["Close"].pct_change(5) * 100.0).fillna(r1_s)
+    r20_s = (df["Close"].pct_change(20) * 100.0).fillna(r5_s)
+
+    hist_slice = pd.DataFrame({
+        "1D%": r1_s,
+        "1W%": r5_s,
+        "1M%": r20_s,
+        "tv": tv_series,
+        "tv_avg": tv_ma20_series,
+    }).tail(HISTORY_BACKFILL_DAYS)
+
+    daily_history = {
+        idx.strftime("%Y-%m-%d"): {
+            "1D%": float(row["1D%"]),
+            "1W%": float(row["1W%"]),
+            "1M%": float(row["1M%"]),
+            "tv": float(row["tv"]),
+            "tv_avg": float(row["tv_avg"]),
         }
+        for idx, row in hist_slice.iterrows()
+    }
 
     return {
         "기준일": last_date,
@@ -607,12 +598,16 @@ def build_and_update_sector_history(
     sector_df: pd.DataFrame,
     market_date: str,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """최근 65거래일(약 3개월) 업종 순위 역산 + sector_history.csv 장기 누적 (최대 180거래일)"""
     date_counts = {}
     for m in metrics_cache.values():
         for d_str in m.get("daily_history", {}).keys():
             date_counts[d_str] = date_counts.get(d_str, 0) + 1
-    valid_dates = sorted([d for d, cnt in date_counts.items() if cnt >= max(3, len(metrics_cache) // 3)])
-    recent_dates = valid_dates[-10:]
+    valid_dates = sorted([
+        d for d, cnt in date_counts.items()
+        if cnt >= max(3, len(metrics_cache) // 3) and d <= market_date
+    ])
+    recent_dates = valid_dates[-HISTORY_BACKFILL_DAYS:]
 
     backfill_rows = []
     for d_str in recent_dates:
@@ -680,6 +675,9 @@ def build_and_update_sector_history(
     frames.append(today_snap)
 
     hist_df = pd.concat(frames, ignore_index=True)
+    hist_df["날짜"] = pd.to_datetime(hist_df["날짜"], errors="coerce").dt.strftime("%Y-%m-%d")
+    hist_df = hist_df.dropna(subset=["날짜"])
+    hist_df = hist_df[hist_df["날짜"] <= market_date].copy()
     hist_df = hist_df.drop_duplicates(subset=["날짜", "업종구분"], keep="last")
     hist_df = hist_df.sort_values(["날짜", "순위"]).reset_index(drop=True)
 
@@ -760,7 +758,6 @@ def fmt_marcap_delta(eok_val) -> str:
 
 
 def fmt_flow_eok(val) -> str:
-    """외국인·기관 순매수 추정액(억원) 표기"""
     if pd.isna(val) or val is None:
         return "-"
     v = float(val)
@@ -827,7 +824,6 @@ def safe_data_val(val, fallback: float = -999999.0) -> str:
 
 
 def collect_golden_cross_rows(df: pd.DataFrame, metrics_cache: dict) -> list[dict]:
-    """중복 종목 제외 후 골든크로스(5-20, 20-60, 50-200) 발생 종목 리스트 생성"""
     unique_df = df.drop_duplicates(subset=["종목코드"])
     type_order = {"50-200일": 0, "20-60일": 1, "5-20일": 2}
     rows = []
@@ -848,7 +844,6 @@ def collect_golden_cross_rows(df: pd.DataFrame, metrics_cache: dict) -> list[dic
                 "외국인_억": r.get("외국인_억"),
                 "기관_억": r.get("기관_억"),
             })
-    # 정렬: 당일 발생 우선 -> 장기 크로스(50-200 > 20-60 > 5-20) -> 1D% 높은 순
     rows.sort(key=lambda x: (x["경과일"], x["유형순서"], -(x["1D%"] if pd.notna(x["1D%"]) else -999)))
     return rows
 
@@ -951,23 +946,45 @@ def build_plotly_payloads(df: pd.DataFrame, sector_df: pd.DataFrame, hist_df: pd
         ],
     }
 
-    # 3) 업종 순위 추이 범프 차트
-    recent_dates = sorted(hist_df["날짜"].unique())[-10:]
-    top10_secs = sector_df.sort_values("주도순위").head(10)["업종구분"].tolist()
-    bump_traces = []
-    for sec in top10_secs:
-        sub = hist_df[(hist_df["업종구분"] == sec) & (hist_df["날짜"].isin(recent_dates))].set_index("날짜")
-        y_ranks = [int(sub.loc[d, "순위"]) if d in sub.index else None for d in recent_dates]
-        bump_traces.append({
-            "name": sec,
-            "x": [d[5:] for d in recent_dates],
-            "y": y_ranks,
-        })
+    # 3) 업종 순위 추이 범프 차트 — 전체 기간·전체 업종 매트릭스 전달
+    all_dates = sorted(hist_df["날짜"].unique().tolist())
+    all_sectors_ordered = sector_df.sort_values("주도순위")["업종구분"].tolist()
+    pivot_rank = hist_df.pivot_table(index="업종구분", columns="날짜", values="순위", aggfunc="last")
+
+    ranks_by_sector = {}
+    for sec in all_sectors_ordered:
+        if sec in pivot_rank.index:
+            ranks_by_sector[sec] = [
+                int(pivot_rank.loc[sec, d]) if (d in pivot_rank.columns and pd.notna(pivot_rank.loc[sec, d])) else None
+                for d in all_dates
+            ]
+        else:
+            ranks_by_sector[sec] = [None] * len(all_dates)
+
+    bump_data = {
+        "dates": all_dates,
+        "sectors": all_sectors_ordered,
+        "ranks": ranks_by_sector,
+        "latest_top10": all_sectors_ordered[:10],
+    }
+
+    sector_meta = {}
+    for _, r in sector_df.iterrows():
+        sector_meta[str(r["업종구분"])] = {
+            "rank": int(r["주도순위"]),
+            "quad": str(r["국면"]),
+            "marcap": fmt_marcap(r["합산시총_억"]),
+            "d1": fmt_pct(r["시총가중_1D%"]),
+            "w1": fmt_pct(r["시총가중_1W%"]),
+            "tv_ratio": fmt_vol(r["거래대금배수"]),
+            "breadth": f"{int(r['상승종목수'])}/{int(r['종목수'])}",
+        }
 
     return {
         "treemap": treemap_data,
         "bubble": bubble_data,
-        "bump": bump_traces,
+        "bump": bump_data,
+        "sector_meta": sector_meta,
     }
 
 
@@ -1013,6 +1030,14 @@ def render_indices_table_html(indices_list: list[dict], for_email: bool = False)
     """
 
 
+def render_sector_trigger(sec_name: str, for_email: bool = False, bold: bool = True) -> str:
+    esc = html.escape(str(sec_name), quote=True)
+    inner = f"<strong>{esc}</strong>" if bold else esc
+    if for_email:
+        return inner
+    return f'<button type="button" class="sector-link-btn" data-sector-trigger="{esc}" onclick="openSectorModal(this.dataset.sectorTrigger)" title="클릭하여 업종 소속 종목 상세 보기">{inner}</button>'
+
+
 def render_leading_block_html(summary: dict, for_email: bool = False) -> str:
     rows = []
     max_tv_ratio = max([float(r["거래대금배수"]) for _, r in summary["leading_sectors"].iterrows() if pd.notna(r["거래대금배수"])] + [1.5])
@@ -1030,7 +1055,7 @@ def render_leading_block_html(summary: dict, for_email: bool = False) -> str:
             f"<tr>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:center;font-weight:700;'>{int(r['주도순위'])}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:center;'>{fmt_rank_delta(r.get('전일순위변동'))}</td>"
-            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'><strong>{html.escape(str(r['업종구분']))}</strong> {quad_badge_html(str(r['국면']))}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{render_sector_trigger(r['업종구분'], for_email=for_email, bold=True)} {quad_badge_html(str(r['국면']))}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;color:{pct_color(r['시총가중_1D%'])};'>{fmt_pct(r['시총가중_1D%'])}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r['시총가중_1W%'])};'>{fmt_pct(r['시총가중_1W%'])}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r['시총증감_1D_억'])};'>{fmt_marcap_delta(r['시총증감_1D_억'])}</td>"
@@ -1061,7 +1086,6 @@ def render_leading_block_html(summary: dict, for_email: bool = False) -> str:
 
 
 def render_golden_cross_block_html(gc_rows: list[dict], for_email: bool = False) -> str:
-    """골든크로스(5-20일, 20-60일, 50-200일) 발생 종목 요약 표"""
     if not gc_rows:
         return """
         <div class="summary-box" style="margin-bottom:16px;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:14px;">
@@ -1069,7 +1093,6 @@ def render_golden_cross_block_html(gc_rows: list[dict], for_email: bool = False)
           <p style="margin:0;font-size:13px;color:#78716c;">최근 5거래일 내 골든크로스 발생(유지) 종목이 없습니다.</p>
         </div>"""
 
-    # 유형별 건수 요약
     cnt_5_20 = sum(1 for x in gc_rows if x["유형"] == "5-20일")
     cnt_20_60 = sum(1 for x in gc_rows if x["유형"] == "20-60일")
     cnt_50_200 = sum(1 for x in gc_rows if x["유형"] == "50-200일")
@@ -1123,7 +1146,7 @@ def render_summary_tables_html(summary: dict, for_email: bool = False) -> str:
     def make_sec_rows(sub):
         return "".join(
             f"<tr>"
-            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{html.escape(str(r['업종구분']))}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{render_sector_trigger(r['업종구분'], for_email=for_email, bold=True)}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{html.escape(str(r['대장주']))}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;color:{pct_color(r['시총가중_1D%'])};'>{fmt_pct(r['시총가중_1D%'])}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r['시총가중_1W%'])};'>{fmt_pct(r['시총가중_1W%'])}</td>"
@@ -1227,7 +1250,7 @@ def build_full_html(
                 <td style="text-align:center;font-weight:700;" data-val="{int(r['주도순위'])}">{int(r['주도순위'])}</td>
                 <td style="text-align:center;" data-val="{safe_data_val(r.get('전일순위변동'), 0)}">{fmt_rank_delta(r.get('전일순위변동'))}</td>
                 <td style="text-align:center;" data-val="{safe_data_val(r.get('주간순위변동'), 0)}">{fmt_rank_delta(r.get('주간순위변동'))}</td>
-                <td data-str="{html.escape(str(r['업종구분']))}"><strong>{html.escape(str(r['업종구분']))}</strong> {quad_badge_html(str(r['국면']))}</td>
+                <td data-str="{html.escape(str(r['업종구분']))}">{render_sector_trigger(r['업종구분'], for_email=False, bold=True)} {quad_badge_html(str(r['국면']))}</td>
                 <td data-str="{html.escape(str(r['대장주']))}">{html.escape(str(r['대장주']))}</td>
                 <td style="text-align:right;" data-val="{safe_data_val(r['합산시총_억'], 0)}">{fmt_marcap(r['합산시총_억'])}</td>
                 <td style="text-align:right;color:{pct_color(r['시총증감_1D_억'])}" data-val="{safe_data_val(r['시총증감_1D_억'], 0)}">{fmt_marcap_delta(r['시총증감_1D_억'])}</td>
@@ -1306,16 +1329,25 @@ def build_full_html(
   .sub-note {{ font-size: 12px; color: #64748b; margin: -8px 0 14px 14px; }}
   .summary-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 18px; }}
   .summary-box {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; overflow-x: auto; }}
-  .chart-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(540px, 1fr)); gap: 18px; margin-top: 16px; }}
+  .chart-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 18px; margin-top: 16px; }}
   .chart-panel {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; }}
   .chart-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px; }}
   .chart-title {{ font-size: 15px; font-weight: 700; color: #1b365d; }}
+  .bump-toolbar {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; padding: 8px 10px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; }}
+  .bump-date-range {{ display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #475569; }}
+  .bump-date-range input[type="date"] {{ padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px; }}
+  .btn-sm {{ border: 1px solid #cbd5e1; background: #fff; color: #334155; padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }}
+  .btn-sm:hover:not(:disabled) {{ background: #e8eef5; color: #1b365d; }}
+  .btn-sm:disabled {{ opacity: 0.4; cursor: not-allowed; }}
+  .btn-sm.primary {{ background: #1b365d; color: #fff; border-color: #1b365d; }}
+  .bump-info {{ font-size: 12px; color: #475569; font-weight: 600; margin-left: auto; }}
   .controls {{ display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }}
   .mkt-tabs {{ display: inline-flex; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; }}
-  .mkt-btn {{ border: none; background: #fff; color: #334155; padding: 7px 13px; font-size: 13px; font-weight: 600; cursor: pointer; }}
+  .mkt-btn {{ border: none; background: #fff; color: #334155; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; }}
   .mkt-btn + .mkt-btn {{ border-left: 1px solid #cbd5e1; }}
   .mkt-btn.active {{ background: #1b365d; color: #fff; }}
   select, input[type="text"] {{ padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 14px; }}
+  .select-sm {{ padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px; background: #fff; }}
   label {{ font-size: 14px; cursor: pointer; display: flex; align-items: center; gap: 6px; }}
   .count-info {{ margin-left: auto; font-size: 13px; color: #64748b; font-weight: 600; }}
   table {{ width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }}
@@ -1332,6 +1364,27 @@ def build_full_html(
   .mkt-kosdaq {{ background: #dcfce7; color: #15803d; }}
   .mkt-etc {{ background: #e5e7eb; color: #4b5563; }}
   .nav-link {{ display: inline-block; margin-top: 10px; color: #93c5fd; font-size: 13px; }}
+  .sector-link-btn {{ background: none; border: none; padding: 0; font: inherit; color: #1d4ed8; cursor: pointer; text-align: left; text-decoration: underline; text-underline-offset: 2px; }}
+  .sector-link-btn:hover {{ color: #1e3a8a; }}
+  .guide-details {{ margin-top: 10px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px 14px; font-size: 12.5px; line-height: 1.6; color: #334155; }}
+  .guide-details summary {{ cursor: pointer; font-weight: 700; color: #1b365d; font-size: 13px; list-style: none; display: flex; align-items: center; justify-content: space-between; }}
+  .guide-details summary::-webkit-details-marker {{ display: none; }}
+  .guide-details summary::after {{ content: "펼치기 ▾"; font-size: 11px; color: #64748b; font-weight: 600; }}
+  .guide-details[open] summary::after {{ content: "접기 ▴"; }}
+  .guide-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }}
+  .guide-item {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 9px 11px; }}
+  .guide-item h4 {{ margin: 0 0 4px 0; font-size: 12.5px; color: #1b365d; }}
+  .guide-item ul {{ margin: 4px 0 0 0; padding-left: 16px; }}
+  .guide-item li {{ margin-bottom: 3px; }}
+  .modal-backdrop {{ display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.58); z-index: 9999; align-items: center; justify-content: center; padding: 18px; }}
+  .modal-backdrop.open {{ display: flex; }}
+  .modal-box {{ background: #ffffff; border-radius: 12px; width: 100%; max-width: 1320px; max-height: 86vh; display: flex; flex-direction: column; box-shadow: 0 20px 50px rgba(0,0,0,0.25); overflow: hidden; }}
+  .modal-header {{ background: #1b365d; color: #ffffff; padding: 14px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }}
+  .modal-title-wrap h3 {{ margin: 0; font-size: 17px; }}
+  .modal-meta {{ font-size: 12px; color: #cbd5e1; margin-top: 4px; }}
+  .modal-close {{ background: rgba(255,255,255,0.15); border: none; color: #ffffff; width: 32px; height: 32px; border-radius: 8px; font-size: 18px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }}
+  .modal-close:hover {{ background: rgba(255,255,255,0.28); }}
+  .modal-body {{ padding: 16px; overflow: auto; }}
 </style>
 </head>
 <body>
@@ -1350,7 +1403,7 @@ def build_full_html(
 
   <div class="card">
     <h2>2. 오늘의 주도 업종 · 골든크로스 & 시황 핵심 요약</h2>
-    <div class="sub-note">주도 순위 = 시총가중 수익률(1D·1W·1M) + 거래대금 유입 배수 | 골든크로스 = 최근 5거래일 내 상향 돌파(현재 유지 중)</div>
+    <div class="sub-note">주도 순위 = 시총가중 수익률(1D·1W·1M) + 거래대금 유입 배수 | 골든크로스 = 최근 5거래일 내 상향 돌파(현재 유지 중) | <strong>업종명 클릭 시 소속 종목 상세 팝업 표시</strong></div>
     {leading_html_block}
     {gc_html_block}
     {summary_html_block}
@@ -1375,13 +1428,66 @@ def build_full_html(
         <div class="chart-header">
           <span class="chart-title">② 주도 업종 로테이션 4분면 (X: 1M 추세 / Y: 1W 가속도 / 크기: 시총 / 색: 거래대금 유입)</span>
         </div>
-        <div id="bubbleChart" style="width:100%;height:420px;"></div>
+        <div id="bubbleChart" style="width:100%;height:460px;"></div>
+        <details class="guide-details">
+          <summary>📖 4분면 로테이션 그래프 보는 법 &amp; 실전 투자 활용 아이디어</summary>
+          <div class="guide-grid">
+            <div class="guide-item">
+              <h4>1. 그래프 4가지 요소 읽는 법</h4>
+              <ul>
+                <li><strong>가로축(X, 1M)</strong>: 중기 추세. 우측(+)일수록 한 달간 자금이 꾸준히 유입된 강세 추세</li>
+                <li><strong>세로축(Y, 1W)</strong>: 단기 가속도. 위쪽(+)일수록 최근 1주일간 탄력이 붙은 상태</li>
+                <li><strong>버블 크기</strong>: 업종 합산 시가총액(체급). 클수록 시장 지수 영향력이 큼</li>
+                <li><strong>버블 색상</strong>: 20일 평균 대비 거래대금 유입 배수. <strong>진한 주황·빨강(1.5x+)</strong>일수록 시장 관심 집중</li>
+              </ul>
+            </div>
+            <div class="guide-item">
+              <h4>2. 4개 국면의 의미 (시계 방향 순환)</h4>
+              <ul>
+                <li><strong style="color:#b45309;">좌상단(순환매초기)</strong>: 중기 소외 후 단기 반등 시작. 차기 주도 업종 후보</li>
+                <li><strong style="color:#dc2626;">우상단(주도강세)</strong>: 중기 추세 + 단기 탄력이 모두 살아있는 현재 시장 주도 업종</li>
+                <li><strong style="color:#3730a3;">우하단(눌림목)</strong>: 중기 강세 업종의 단기 숨고르기 구간</li>
+                <li><strong style="color:#64748b;">좌하단(약세소외)</strong>: 추세·탄력 모두 부진. 바닥 확인 전 성급한 진입 주의</li>
+              </ul>
+            </div>
+            <div class="guide-item">
+              <h4>3. 실전 투자 활용 아이디어</h4>
+              <ul>
+                <li><strong>주도주 추세 추종(우상단)</strong>: 버블 클릭 → 업종 내 <strong>대장주</strong> 또는 <strong>외국인·기관 동반 순매수</strong> 종목 위주 대응 (단, MA20 이격 과열 시 추격 자제)</li>
+                <li><strong>눌림목 재진입(우하단)</strong>: 거래대금이 줄며(회색) 조정받는 주도 업종에서 <strong>MA20 이격 0~5% 이내 + 수급 유지 종목</strong> 선별 (대량 거래 하락은 고점 이탈 주의)</li>
+                <li><strong>순환매 선취매(좌상단)</strong>: 거래대금 유입이 <strong>1.5x 이상(빨강)</strong>으로 켜지면서 <strong>5-20일 골든크로스</strong>가 동시 발생한 업종을 우선 모니터링</li>
+              </ul>
+            </div>
+          </div>
+        </details>
       </div>
       <div class="chart-panel">
         <div class="chart-header">
-          <span class="chart-title">③ 주도 업종 순위 추이 (최근 10거래일 TOP 10)</span>
+          <span class="chart-title">③ 주도 업종 순위 추이</span>
+          <span class="bump-info" id="bumpRangeInfo"></span>
         </div>
-        <div id="bumpChart" style="width:100%;height:420px;"></div>
+        <div class="bump-toolbar">
+          <div class="mkt-tabs" id="bumpPresetTabs">
+            <button type="button" class="mkt-btn" onclick="setBumpPreset(5, this)">1주</button>
+            <button type="button" class="mkt-btn active" onclick="setBumpPreset(10, this)">2주(10일)</button>
+            <button type="button" class="mkt-btn" onclick="setBumpPreset(22, this)">1개월</button>
+            <button type="button" class="mkt-btn" onclick="setBumpPreset(65, this)">3개월</button>
+            <button type="button" class="mkt-btn" onclick="setBumpPreset(0, this)">전체</button>
+          </div>
+          <button type="button" class="btn-sm" id="bumpPrevBtn" onclick="shiftBumpWindow(-1)">◀ 이전</button>
+          <button type="button" class="btn-sm" id="bumpNextBtn" onclick="shiftBumpWindow(1)">다음 ▶</button>
+          <select id="bumpSectorMode" class="select-sm" onchange="renderBumpCurrent()">
+            <option value="end_top10">선택기간 종료일 TOP 10</option>
+            <option value="latest_top10">최신일 TOP 10 고정</option>
+          </select>
+          <div class="bump-date-range">
+            <input type="date" id="bumpStartDate">
+            <span>~</span>
+            <input type="date" id="bumpEndDate">
+            <button type="button" class="btn-sm primary" onclick="applyBumpCustomRange()">적용</button>
+          </div>
+        </div>
+        <div id="bumpChart" style="width:100%;height:410px;"></div>
       </div>
     </div>
   </div>
@@ -1459,6 +1565,43 @@ def build_full_html(
   </div>
 </div>
 
+<!-- 업종 소속 종목 상세 팝업 (Modal) -->
+<div id="sectorModal" class="modal-backdrop" onclick="if(event.target===this) closeSectorModal()">
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modalSectorTitle">
+    <div class="modal-header">
+      <div class="modal-title-wrap">
+        <h3 id="modalSectorTitle">업종 상세 종목</h3>
+        <div class="modal-meta" id="modalSectorMeta"></div>
+      </div>
+      <button type="button" class="modal-close" onclick="closeSectorModal()" aria-label="닫기">✕</button>
+    </div>
+    <div class="modal-body">
+      <table id="modalStockTable">
+        <thead>
+          <tr>
+            <th>업종</th>
+            <th>시장</th>
+            <th>기업명</th>
+            <th onclick="sortTableById('modalStockTable', 3, false)">시가총액 ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 4, false)">종가 ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 5, false)">1D ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 6, false)">1W ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 7, false)">1M ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 8, false)">3M ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 9, false)">6M ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 10, false)">외국인(억) ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 11, false)">기관(억) ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 12, false)">MA20이격 ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 13, false)">52주고점 ⇅</th>
+            <th onclick="sortTableById('modalStockTable', 14, false)">거래량배수 ⇅</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
 <script>
 const CHART_DATA = {payload_json};
 
@@ -1530,30 +1673,171 @@ function renderBubble() {{
       {{ xref: "paper", yref: "paper", x: 0.02, y: 0.02, text: "약세소외", showarrow: false, font: {{ color: "#64748b", size: 12 }} }}
     ]
   }}, {{ responsive: true, displayModeBar: false }});
+  const bubbleEl = document.getElementById("bubbleChart");
+  if (bubbleEl && bubbleEl.on) {{
+    bubbleEl.on("plotly_click", function(ev) {{
+      if (ev && ev.points && ev.points.length > 0 && ev.points[0].text) {{
+        openSectorModal(ev.points[0].text);
+      }}
+    }});
+  }}
 }}
 
-function renderBump() {{
-  const traces = CHART_DATA.bump.map(tr => ({{
-    type: "scatter",
-    mode: "lines+markers",
-    name: tr.name,
-    x: tr.x,
-    y: tr.y,
-    line: {{ width: 2.5, shape: "spline" }},
-    marker: {{ size: 7 }},
-    hovertemplate: "<b>" + tr.name + "</b><br>%{{x}}: %{{y}}위<extra></extra>"
-  }}));
-  Plotly.newPlot("bumpChart", traces, {{
-    margin: {{ t: 20, l: 45, r: 10, b: 40 }},
+// ③ 주도 업종 순위 추이 (기간 프리셋 · 이전/다음 이동 · 직접 기간 지정 + 최근 일자 X축 보장)
+const BUMP_ALL_DATES = CHART_DATA.bump.dates || [];
+let bumpStartIdx = Math.max(0, BUMP_ALL_DATES.length - 10);
+let bumpEndIdx = Math.max(0, BUMP_ALL_DATES.length - 1);
+let bumpWindowSize = 10;
+
+function initBumpControls() {{
+  if (BUMP_ALL_DATES.length === 0) return;
+  const minD = BUMP_ALL_DATES[0];
+  const maxD = BUMP_ALL_DATES[BUMP_ALL_DATES.length - 1];
+  const sEl = document.getElementById("bumpStartDate");
+  const eEl = document.getElementById("bumpEndDate");
+  sEl.min = minD; sEl.max = maxD;
+  eEl.min = minD; eEl.max = maxD;
+  renderBumpCurrent();
+}}
+
+function setBumpPreset(days, btn) {{
+  document.querySelectorAll("#bumpPresetTabs .mkt-btn").forEach(b => b.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  const total = BUMP_ALL_DATES.length;
+  if (total === 0) return;
+  bumpEndIdx = total - 1;
+  if (days <= 0 || days >= total) {{
+    bumpStartIdx = 0;
+    bumpWindowSize = total;
+  }} else {{
+    bumpWindowSize = days;
+    bumpStartIdx = Math.max(0, total - days);
+  }}
+  renderBumpCurrent();
+}}
+
+function shiftBumpWindow(dir) {{
+  const total = BUMP_ALL_DATES.length;
+  if (total === 0) return;
+  const span = bumpEndIdx - bumpStartIdx + 1;
+  const step = Math.max(1, span);
+  let newEnd = bumpEndIdx + dir * step;
+  let newStart = newEnd - span + 1;
+  if (newStart < 0) {{
+    newStart = 0;
+    newEnd = Math.min(total - 1, span - 1);
+  }}
+  if (newEnd >= total) {{
+    newEnd = total - 1;
+    newStart = Math.max(0, total - span);
+  }}
+  bumpStartIdx = newStart;
+  bumpEndIdx = newEnd;
+  renderBumpCurrent();
+}}
+
+function applyBumpCustomRange() {{
+  const total = BUMP_ALL_DATES.length;
+  if (total === 0) return;
+  const sVal = document.getElementById("bumpStartDate").value;
+  const eVal = document.getElementById("bumpEndDate").value;
+  if (!sVal || !eVal || sVal > eVal) {{
+    alert("시작일이 종료일보다 앞서야 합니다.");
+    return;
+  }}
+  let sIdx = BUMP_ALL_DATES.findIndex(d => d >= sVal);
+  if (sIdx === -1) sIdx = total - 1;
+  let eIdx = total - 1;
+  for (let i = total - 1; i >= 0; i--) {{
+    if (BUMP_ALL_DATES[i] <= eVal) {{
+      eIdx = i;
+      break;
+    }}
+  }}
+  if (eIdx < sIdx) eIdx = sIdx;
+  bumpStartIdx = sIdx;
+  bumpEndIdx = eIdx;
+  bumpWindowSize = eIdx - sIdx + 1;
+  document.querySelectorAll("#bumpPresetTabs .mkt-btn").forEach(b => b.classList.remove("active"));
+  renderBumpCurrent();
+}}
+
+function renderBumpCurrent() {{
+  const total = BUMP_ALL_DATES.length;
+  if (total === 0) return;
+  const sliceDates = BUMP_ALL_DATES.slice(bumpStartIdx, bumpEndIdx + 1);
+  const xLabels = sliceDates.map(d => d.slice(5)); // MM-DD (문자열 카테고리)
+
+  // 시작/종료 날짜 입력창 및 버튼 상태 동기화
+  document.getElementById("bumpStartDate").value = sliceDates[0];
+  document.getElementById("bumpEndDate").value = sliceDates[sliceDates.length - 1];
+  document.getElementById("bumpRangeInfo").innerText =
+    sliceDates[0] + " ~ " + sliceDates[sliceDates.length - 1] + " (" + sliceDates.length + "거래일)";
+  document.getElementById("bumpPrevBtn").disabled = (bumpStartIdx <= 0);
+  document.getElementById("bumpNextBtn").disabled = (bumpEndIdx >= total - 1);
+
+  // 표시 대상 TOP 10 업종 선정
+  const mode = document.getElementById("bumpSectorMode").value;
+  let targetSectors = CHART_DATA.bump.latest_top10 || [];
+  if (mode === "end_top10") {{
+    const scored = (CHART_DATA.bump.sectors || []).map(sec => {{
+      const arr = CHART_DATA.bump.ranks[sec] || [];
+      const rk = arr[bumpEndIdx];
+      return {{ sec, rk: (rk == null ? 999 : rk) }};
+    }});
+    scored.sort((a, b) => a.rk - b.rk);
+    targetSectors = scored.slice(0, 10).map(o => o.sec);
+  }}
+
+  const showMarkers = sliceDates.length <= 25;
+  const traces = targetSectors.map(sec => {{
+    const fullArr = CHART_DATA.bump.ranks[sec] || [];
+    const ySlice = fullArr.slice(bumpStartIdx, bumpEndIdx + 1);
+    return {{
+      type: "scatter",
+      mode: showMarkers ? "lines+markers" : "lines",
+      name: sec,
+      x: xLabels,
+      y: ySlice,
+      customdata: sliceDates,
+      line: {{ width: 2.3, shape: "spline" }},
+      marker: {{ size: 6 }},
+      hovertemplate: "<b>" + sec + "</b><br>%{{customdata}}: %{{y}}위<extra></extra>"
+    }};
+  }});
+
+  // X축 눈금 계산: 15거래일 이하는 모든 날짜 표시, 초과는 시작일과 마지막(최근) 일자를 반드시 포함
+  let tickVals = xLabels;
+  if (xLabels.length > 15) {{
+    const step = Math.ceil((xLabels.length - 1) / 9);
+    const idxs = new Set([0, xLabels.length - 1]);
+    for (let i = 0; i < xLabels.length; i += step) {{
+      if (xLabels.length - 1 - i >= Math.ceil(step / 2)) idxs.add(i);
+    }}
+    tickVals = Array.from(idxs).sort((a, b) => a - b).map(i => xLabels[i]);
+  }}
+
+  Plotly.react("bumpChart", traces, {{
+    margin: {{ t: 18, l: 45, r: 28, b: 48 }},
     yaxis: {{ title: "주도 순위", autorange: "reversed", dtick: 2 }},
-    xaxis: {{ title: "거래일" }},
-    legend: {{ orientation: "h", y: -0.22, font: {{ size: 11 }} }}
+    xaxis: {{
+      title: "거래일",
+      type: "category",
+      categoryorder: "array",
+      categoryarray: xLabels,
+      tickmode: "array",
+      tickvals: tickVals,
+      ticktext: tickVals,
+      tickangle: xLabels.length > 10 ? -30 : 0,
+      range: [-0.35, xLabels.length - 0.5]
+    }},
+    legend: {{ orientation: "h", y: -0.28, font: {{ size: 11 }} }}
   }}, {{ responsive: true, displayModeBar: false }});
 }}
 
 renderTreemap("1d");
 renderBubble();
-renderBump();
+initBumpControls();
 
 let currentMarket = "ALL";
 
@@ -1601,6 +1885,48 @@ function sortTableById(tableId, colIdx, isText) {{
   }});
   rows.forEach(r => tbody.appendChild(r));
 }}
+
+function openSectorModal(sectorName) {{
+  const modal = document.getElementById("sectorModal");
+  const titleEl = document.getElementById("modalSectorTitle");
+  const metaEl = document.getElementById("modalSectorMeta");
+  const modalTbody = document.querySelector("#modalStockTable tbody");
+  modalTbody.innerHTML = "";
+
+  const srcRows = document.querySelectorAll("#stockTable tbody tr");
+  let matched = 0;
+  srcRows.forEach(tr => {{
+    if (tr.dataset.sector === sectorName) {{
+      const clone = tr.cloneNode(true);
+      clone.style.display = "";
+      modalTbody.appendChild(clone);
+      matched += 1;
+    }}
+  }});
+
+  titleEl.innerText = sectorName + " — 소속 종목 상세 (" + matched + "개)";
+  const sm = (CHART_DATA.sector_meta || {{}})[sectorName];
+  if (sm) {{
+    metaEl.innerText =
+      "주도 " + sm.rank + "위 (" + sm.quad + ") | 합산시총 " + sm.marcap +
+      " | 가중 1D " + sm.d1 + " | 가중 1W " + sm.w1 +
+      " | 거래대금 유입 " + sm.tv_ratio + " | 상승확산 " + sm.breadth;
+  }} else {{
+    metaEl.innerText = "총 " + matched + "개 종목 (헤더 클릭 시 정렬 가능)";
+  }}
+
+  modal.classList.add("open");
+  document.body.style.overflow = "hidden";
+}}
+
+function closeSectorModal() {{
+  document.getElementById("sectorModal").classList.remove("open");
+  document.body.style.overflow = "";
+}}
+
+document.addEventListener("keydown", function(e) {{
+  if (e.key === "Escape") closeSectorModal();
+}});
 </script>
 </body>
 </html>"""
@@ -1669,7 +1995,7 @@ def build_email_html(summary: dict, indices_list: list[dict], market_date: str, 
       {leading_email_block}
       {gc_email_block}
       {summary_email_block}
-      <p style="font-size:12px;color:#9ca3af;margin-top:24px;">※ 첨부된 HTML 파일 또는 상단 링크({SITE_BASE_URL})에서 시총 히트맵, 로테이션 4분면, 순위 추이 차트와 외국인/기관 수급 정렬을 이용할 수 있습니다.</p>
+      <p style="font-size:12px;color:#9ca3af;margin-top:24px;">※ 첨부된 HTML 파일 또는 상단 링크({SITE_BASE_URL})에서 시총 히트맵, 로테이션 4분면, 순위 추이(기간 선택) 차트와 외국인/기관 수급 정렬을 이용할 수 있습니다.</p>
     </div></body></html>"""
 
 
@@ -1716,7 +2042,7 @@ def main():
         for _, row in df.iterrows()
     ]
 
-    # 200일 이동평균(MA200) 및 골든크로스 탐색을 위해 420일치 조회
+    # 200일 이동평균(MA200) 및 3개월 순위 역산용으로 420일치 조회
     start_date = (NOW_KST - timedelta(days=420)).strftime("%Y-%m-%d")
     unique_codes = [c for c in df["종목코드"].unique() if c]
 
@@ -1816,7 +2142,7 @@ def main():
         (sector_df["거래대금_억"] / total_tv * 100.0).round(2) if total_tv > 0 else 0.0
     )
 
-    # 히스토리 CSV 누적 및 전일/주간 순위 변동 계산
+    # 히스토리 CSV 누적 및 전일/주간 순위 변동 계산 (최근 65거래일 역산 포함)
     sector_df, hist_df = build_and_update_sector_history(df, metrics_cache, sector_df, market_date)
 
     # 공통 요약(골든크로스 포함) & Plotly 그래픽 데이터 생성
