@@ -1,0 +1,43 @@
+name: Monthly Korean Stock Sector Report
+
+on:
+  schedule:
+    # UTC 매달 28~31일 12:00 = 한국시간(KST) 21:00 (periodic_report.py가 실제 말일만 판별해 실행)
+    - cron: '0 12 28-31 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-send-monthly:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate Monthly Report & Send Gmail
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: python periodic_report.py --mode monthly
+
+      - name: Commit & Push Monthly Report to GitHub Pages
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/
+          git diff --staged --quiet || git commit -m "Monthly stock sector report update"
+          git push
