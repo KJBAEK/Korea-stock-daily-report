@@ -1965,36 +1965,67 @@ document.addEventListener("keydown", function(e) {{
 
 
 def update_archive_index(latest_date: str):
-    files = sorted(glob.glob("docs/reports/*.html"), reverse=True)
-    items = []
-    for f in files:
-        fname = os.path.basename(f)
-        date_label = fname.replace(".html", "")
-        items.append(
-            f'<li><a href="reports/{fname}"><strong>{date_label}</strong> 한국 주식 업종·대장주 일일 리포트</a></li>'
+    """docs/index.html에 일일 / 주간 / 월간 리포트 목록을 통합 갱신"""
+    daily_files = sorted(glob.glob("docs/reports/*.html"), reverse=True)
+    weekly_files = sorted(glob.glob("docs/weekly/*.html"), reverse=True)
+    monthly_files = sorted(glob.glob("docs/monthly/*.html"), reverse=True)
+
+    def make_items(files, prefix, suffix_label):
+        if not files:
+            return "<li style='color:#94a3b8;'>아직 생성된 리포트가 없습니다.</li>"
+        return "".join(
+            f'<li><a href="{prefix}/{os.path.basename(f)}"><strong>{os.path.basename(f).replace(".html", "")}</strong> {suffix_label}</a></li>'
+            for f in files[:60]
         )
+
+    btns = [f'<a class="latest-btn" href="latest.html">최신 일일 리포트 ({latest_date})</a>']
+    if os.path.exists("docs/weekly_latest.html"):
+        btns.append('<a class="latest-btn weekly" href="weekly_latest.html">최신 주간 리포트</a>')
+    if os.path.exists("docs/monthly_latest.html"):
+        btns.append('<a class="latest-btn monthly" href="monthly_latest.html">최신 월간 리포트</a>')
 
     index_html = f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>한국 주식 업종별 일일 리포트 아카이브</title>
+<title>한국 주식 업종별 리포트 아카이브</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; background: #f8fafc; color: #1e293b; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; max-width: 860px; margin: 36px auto; padding: 0 20px; background: #f8fafc; color: #1e293b; }}
   h1 {{ color: #1b365d; border-bottom: 3px solid #1b365d; padding-bottom: 12px; }}
-  .latest-btn {{ display: inline-block; background: #1b365d; color: #fff; padding: 12px 20px; border-radius: 8px; text-decoration: none; font-weight: 700; margin: 12px 0 24px; }}
+  .btn-row {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0 22px; }}
+  .latest-btn {{ display: inline-block; background: #1b365d; color: #fff; padding: 11px 18px; border-radius: 8px; text-decoration: none; font-weight: 700; font-size: 14px; }}
+  .latest-btn.weekly {{ background: #0f766e; }}
+  .latest-btn.monthly {{ background: #4338ca; }}
+  .tabs {{ display: flex; gap: 8px; margin-bottom: 14px; }}
+  .tab-btn {{ border: 1px solid #cbd5e1; background: #fff; color: #334155; padding: 8px 16px; border-radius: 8px; font-weight: 700; cursor: pointer; }}
+  .tab-btn.active {{ background: #1b365d; color: #fff; border-color: #1b365d; }}
+  .tab-panel {{ display: none; }}
+  .tab-panel.active {{ display: block; }}
   ul {{ list-style: none; padding: 0; }}
-  li {{ background: #fff; margin-bottom: 10px; padding: 14px 18px; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,0.06); }}
+  li {{ background: #fff; margin-bottom: 8px; padding: 12px 16px; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,0.06); }}
   a {{ color: #1d4ed8; text-decoration: none; }}
 </style>
 </head>
 <body>
-  <h1>한국 주식 업종별 일일 리포트</h1>
-  <a class="latest-btn" href="latest.html">최신 리포트 바로 보기 ({latest_date})</a>
-  <ul>
-    {"".join(items)}
-  </ul>
+  <h1>한국 주식 업종별 시황 리포트 아카이브</h1>
+  <div class="btn-row">{"".join(btns)}</div>
+  <div class="tabs">
+    <button type="button" class="tab-btn active" onclick="showTab('daily', this)">일일 리포트 ({len(daily_files)})</button>
+    <button type="button" class="tab-btn" onclick="showTab('weekly', this)">주간 리포트 ({len(weekly_files)})</button>
+    <button type="button" class="tab-btn" onclick="showTab('monthly', this)">월간 리포트 ({len(monthly_files)})</button>
+  </div>
+  <div id="tab-daily" class="tab-panel active"><ul>{make_items(daily_files, "reports", "일일 시황 리포트")}</ul></div>
+  <div id="tab-weekly" class="tab-panel"><ul>{make_items(weekly_files, "weekly", "주간 분석 리포트")}</ul></div>
+  <div id="tab-monthly" class="tab-panel"><ul>{make_items(monthly_files, "monthly", "월간 분석 리포트")}</ul></div>
+  <script>
+    function showTab(id, btn) {{
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('tab-' + id).classList.add('active');
+      btn.classList.add('active');
+    }}
+  </script>
 </body>
 </html>"""
     with open("docs/index.html", "w", encoding="utf-8") as fp:
