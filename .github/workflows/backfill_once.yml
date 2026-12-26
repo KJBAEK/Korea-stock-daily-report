@@ -1,0 +1,42 @@
+name: One-Time Backfill Past Daily Reports
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_dates:
+        description: '비워두면 기존 docs/reports/ 전체 재발행 (특정일만 원하면 쉼표 구분: 2026-12-15,2026-12-16)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  backfill-once:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Regenerate Past Daily Reports (No Email)
+        env:
+          TARGET_DATES: ${{ github.event.inputs.target_dates }}
+        run: python backfill_reports.py
+
+      - name: Commit & Push Updated Reports
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/
+          git diff --staged --quiet || git commit -m "One-time backfill of past daily reports"
+          git push
