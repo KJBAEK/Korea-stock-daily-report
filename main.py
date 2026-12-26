@@ -559,6 +559,13 @@ def weighted_return(grp: pd.DataFrame, col: str) -> float | None:
     return round(float(sub[col].mean()), 2)
 
 
+def equal_return(grp: pd.DataFrame, col: str) -> float | None:
+    sub = grp.dropna(subset=[col])
+    if sub.empty:
+        return None
+    return round(float(sub[col].mean()), 2)
+
+
 def calc_marcap_delta(grp: pd.DataFrame, ret_col: str) -> float:
     total_delta = 0.0
     for _, r in grp.iterrows():
@@ -851,8 +858,10 @@ def collect_golden_cross_rows(df: pd.DataFrame, metrics_cache: dict) -> list[dic
 def compute_summary_datasets(df: pd.DataFrame, sector_df: pd.DataFrame, metrics_cache: dict) -> dict:
     leading_sectors = sector_df.sort_values("주도순위", ascending=True).head(6)
     rank_climbers = sector_df.dropna(subset=["전일순위변동"]).sort_values("전일순위변동", ascending=False).head(5)
-    top_sectors = sector_df.sort_values("시총가중_1D%", ascending=False).head(5)
-    bot_sectors = sector_df.sort_values("시총가중_1D%", ascending=True).head(5)
+    top_sectors = sector_df.sort_values("시총가중_1D%", ascending=False).head(7)
+    bot_sectors = sector_df.sort_values("시총가중_1D%", ascending=True).head(7)
+    top_sectors_eq = sector_df.sort_values("산술평균_1D%", ascending=False).head(7)
+    bot_sectors_eq = sector_df.sort_values("산술평균_1D%", ascending=True).head(7)
     unique_df = df.drop_duplicates(subset=["종목코드"]).dropna(subset=["1D%"])
     top_movers = unique_df.sort_values("1D%", ascending=False).head(7)
     vol_surge = unique_df.dropna(subset=["거래량배수"]).sort_values("거래량배수", ascending=False).head(5)
@@ -863,6 +872,8 @@ def compute_summary_datasets(df: pd.DataFrame, sector_df: pd.DataFrame, metrics_
         "rank_climbers": rank_climbers,
         "top_sectors": top_sectors,
         "bot_sectors": bot_sectors,
+        "top_sectors_eq": top_sectors_eq,
+        "bot_sectors_eq": bot_sectors_eq,
         "top_movers": top_movers,
         "vol_surge": vol_surge,
         "golden_crosses": golden_crosses,
@@ -929,24 +940,7 @@ def build_plotly_payloads(df: pd.DataFrame, sector_df: pd.DataFrame, hist_df: pd
         "t_1m": tm_text_1m,
     }
 
-    # 2) 주도 업종 로테이션 4분면 버블 차트
-    bubble_data = {
-        "x": [float(v) if pd.notna(v) else 0.0 for v in sector_df["시총가중_1M%"]],
-        "y": [float(v) if pd.notna(v) else 0.0 for v in sector_df["시총가중_1W%"]],
-        "labels": [str(v) for v in sector_df["업종구분"]],
-        "sizes": [max(14.0, min(58.0, (float(v) ** 0.36) * 0.75)) if pd.notna(v) and v > 0 else 14.0 for v in sector_df["합산시총_억"]],
-        "colors": [float(v) if pd.notna(v) else 1.0 for v in sector_df["거래대금배수"]],
-        "hover": [
-            f"<b>{r['업종구분']}</b> (주도 {int(r['주도순위'])}위 / {r['국면']})<br>"
-            f"합산시총: {fmt_marcap(r['합산시총_억'])} (1D {fmt_marcap_delta(r['시총증감_1D_억'])})<br>"
-            f"시총가중 1M: {fmt_pct(r['시총가중_1M%'])} | 1W: {fmt_pct(r['시총가중_1W%'])} | 1D: {fmt_pct(r['시총가중_1D%'])}<br>"
-            f"거래대금: {fmt_marcap(r['거래대금_억'])} (20일 평균 대비 {fmt_vol(r['거래대금배수'])})<br>"
-            f"상승종목비율: {int(r['상승종목수'])}/{int(r['종목수'])} ({r['상승비율%']:.0f}%)"
-            for _, r in sector_df.iterrows()
-        ],
-    }
-
-    # 3) 업종 순위 추이 범프 차트 — 전체 기간·전체 업종 매트릭스 전달
+    # 2) 업종 순위 추이 범프 차트 — 전체 기간·전체 업종 매트릭스 전달
     all_dates = sorted(hist_df["날짜"].unique().tolist())
     all_sectors_ordered = sector_df.sort_values("주도순위")["업종구분"].tolist()
     pivot_rank = hist_df.pivot_table(index="업종구분", columns="날짜", values="순위", aggfunc="last")
@@ -982,7 +976,6 @@ def build_plotly_payloads(df: pd.DataFrame, sector_df: pd.DataFrame, hist_df: pd
 
     return {
         "treemap": treemap_data,
-        "bubble": bubble_data,
         "bump": bump_data,
         "sector_meta": sector_meta,
     }
@@ -1143,13 +1136,13 @@ def render_golden_cross_block_html(gc_rows: list[dict], for_email: bool = False)
 
 
 def render_summary_tables_html(summary: dict, for_email: bool = False) -> str:
-    def make_sec_rows(sub):
+    def make_sec_rows(sub, col_1d: str = "시총가중_1D%", col_1w: str = "시총가중_1W%"):
         return "".join(
             f"<tr>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{render_sector_trigger(r['업종구분'], for_email=for_email, bold=True)}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{html.escape(str(r['대장주']))}</td>"
-            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;color:{pct_color(r['시총가중_1D%'])};'>{fmt_pct(r['시총가중_1D%'])}</td>"
-            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r['시총가중_1W%'])};'>{fmt_pct(r['시총가중_1W%'])}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;color:{pct_color(r[col_1d])};'>{fmt_pct(r[col_1d])}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r[col_1w])};'>{fmt_pct(r[col_1w])}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r['시총증감_1D_억'])};'>{fmt_marcap_delta(r['시총증감_1D_억'])}</td>"
             f"</tr>"
             for _, r in sub.iterrows()
@@ -1176,23 +1169,56 @@ def render_summary_tables_html(summary: dict, for_email: bool = False) -> str:
         for _, r in summary["vol_surge"].iterrows()
     )
 
-    sec_top_box = f"""
-    <div class="summary-box">
-      <h3 style="color:#dc2626;margin:0 0 10px 0;font-size:15px;">▲ 강세 업종 TOP 5 (시총가중 1D 기준)</h3>
-      <table style="width:100%;border-collapse:collapse;font-size:13px;">
-        <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th style="padding:7px 8px;text-align:right;">가중 1D</th><th style="padding:7px 8px;text-align:right;">가중 1W</th><th style="padding:7px 8px;text-align:right;">시총증감</th></tr></thead>
-        <tbody>{make_sec_rows(summary["top_sectors"])}</tbody>
-      </table>
-    </div>"""
+    if for_email:
+        sec_top_box = f"""
+        <div class="summary-box">
+          <h3 style="color:#dc2626;margin:0 0 10px 0;font-size:15px;">▲ 강세 업종 TOP 7 (시총가중 1D 기준)</h3>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th style="padding:7px 8px;text-align:right;">가중 1D</th><th style="padding:7px 8px;text-align:right;">가중 1W</th><th style="padding:7px 8px;text-align:right;">시총증감</th></tr></thead>
+            <tbody>{make_sec_rows(summary["top_sectors"])}</tbody>
+          </table>
+        </div>"""
 
-    sec_bot_box = f"""
-    <div class="summary-box">
-      <h3 style="color:#2563eb;margin:0 0 10px 0;font-size:15px;">▼ 약세 업종 TOP 5 (시총가중 1D 기준)</h3>
-      <table style="width:100%;border-collapse:collapse;font-size:13px;">
-        <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th style="padding:7px 8px;text-align:right;">가중 1D</th><th style="padding:7px 8px;text-align:right;">가중 1W</th><th style="padding:7px 8px;text-align:right;">시총증감</th></tr></thead>
-        <tbody>{make_sec_rows(summary["bot_sectors"])}</tbody>
-      </table>
-    </div>"""
+        sec_bot_box = f"""
+        <div class="summary-box">
+          <h3 style="color:#2563eb;margin:0 0 10px 0;font-size:15px;">▼ 약세 업종 TOP 7 (시총가중 1D 기준)</h3>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th style="padding:7px 8px;text-align:right;">가중 1D</th><th style="padding:7px 8px;text-align:right;">가중 1W</th><th style="padding:7px 8px;text-align:right;">시총증감</th></tr></thead>
+            <tbody>{make_sec_rows(summary["bot_sectors"])}</tbody>
+          </table>
+        </div>"""
+    else:
+        sec_top_box = f"""
+        <div class="summary-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+            <h3 id="topSecTitle" style="color:#dc2626;margin:0;font-size:15px;">▲ 강세 업종 TOP 7 (시총가중 1D)</h3>
+            <div class="mkt-tabs sum-sec-tabs">
+              <button type="button" class="mkt-btn active" data-mode="w" onclick="setSummarySectorMode('w')">시총가중</button>
+              <button type="button" class="mkt-btn" data-mode="eq" onclick="setSummarySectorMode('eq')">산술평균</button>
+            </div>
+          </div>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th class="sum-col-1d" style="padding:7px 8px;text-align:right;">가중 1D</th><th class="sum-col-1w" style="padding:7px 8px;text-align:right;">가중 1W</th><th style="padding:7px 8px;text-align:right;">시총증감</th></tr></thead>
+            <tbody id="topSecBodyW">{make_sec_rows(summary["top_sectors"], "시총가중_1D%", "시총가중_1W%")}</tbody>
+            <tbody id="topSecBodyEq" style="display:none;">{make_sec_rows(summary["top_sectors_eq"], "산술평균_1D%", "산술평균_1W%")}</tbody>
+          </table>
+        </div>"""
+
+        sec_bot_box = f"""
+        <div class="summary-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+            <h3 id="botSecTitle" style="color:#2563eb;margin:0;font-size:15px;">▼ 약세 업종 TOP 7 (시총가중 1D)</h3>
+            <div class="mkt-tabs sum-sec-tabs">
+              <button type="button" class="mkt-btn active" data-mode="w" onclick="setSummarySectorMode('w')">시총가중</button>
+              <button type="button" class="mkt-btn" data-mode="eq" onclick="setSummarySectorMode('eq')">산술평균</button>
+            </div>
+          </div>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th class="sum-col-1d" style="padding:7px 8px;text-align:right;">가중 1D</th><th class="sum-col-1w" style="padding:7px 8px;text-align:right;">가중 1W</th><th style="padding:7px 8px;text-align:right;">시총증감</th></tr></thead>
+            <tbody id="botSecBodyW">{make_sec_rows(summary["bot_sectors"], "시총가중_1D%", "시총가중_1W%")}</tbody>
+            <tbody id="botSecBodyEq" style="display:none;">{make_sec_rows(summary["bot_sectors_eq"], "산술평균_1D%", "산술평균_1W%")}</tbody>
+          </table>
+        </div>"""
 
     mover_box = f"""
     <div class="summary-box">
@@ -1243,28 +1269,43 @@ def build_full_html(
         f'<option value="{html.escape(s)}">{html.escape(s)}</option>' for s in sectors
     )
 
-    sector_rows = []
-    for _, r in sector_df.iterrows():
-        sector_rows.append(
-            f"""<tr>
-                <td style="text-align:center;font-weight:700;" data-val="{int(r['주도순위'])}">{int(r['주도순위'])}</td>
-                <td style="text-align:center;" data-val="{safe_data_val(r.get('전일순위변동'), 0)}">{fmt_rank_delta(r.get('전일순위변동'))}</td>
-                <td style="text-align:center;" data-val="{safe_data_val(r.get('주간순위변동'), 0)}">{fmt_rank_delta(r.get('주간순위변동'))}</td>
-                <td data-str="{html.escape(str(r['업종구분']))}">{render_sector_trigger(r['업종구분'], for_email=False, bold=True)} {quad_badge_html(str(r['국면']))}</td>
-                <td data-str="{html.escape(str(r['대장주']))}">{html.escape(str(r['대장주']))}</td>
-                <td style="text-align:right;" data-val="{safe_data_val(r['합산시총_억'], 0)}">{fmt_marcap(r['합산시총_억'])}</td>
-                <td style="text-align:right;color:{pct_color(r['시총증감_1D_억'])}" data-val="{safe_data_val(r['시총증감_1D_억'], 0)}">{fmt_marcap_delta(r['시총증감_1D_억'])}</td>
-                <td style="text-align:right;font-weight:700;color:{pct_color(r['시총가중_1D%'])}" data-val="{safe_data_val(r['시총가중_1D%'])}">{fmt_pct(r['시총가중_1D%'])}</td>
-                <td style="text-align:right;font-weight:600;color:{pct_color(r['시총가중_1W%'])}" data-val="{safe_data_val(r['시총가중_1W%'])}">{fmt_pct(r['시총가중_1W%'])}</td>
-                <td style="text-align:right;color:{pct_color(r['시총가중_1M%'])}" data-val="{safe_data_val(r['시총가중_1M%'])}">{fmt_pct(r['시총가중_1M%'])}</td>
-                <td style="text-align:right;color:{pct_color(r['업종평균_3M%'])}" data-val="{safe_data_val(r['업종평균_3M%'])}">{fmt_pct(r['업종평균_3M%'])}</td>
-                <td style="text-align:right;color:{pct_color(r['업종평균_6M%'])}" data-val="{safe_data_val(r['업종평균_6M%'])}">{fmt_pct(r['업종평균_6M%'])}</td>
-                <td style="text-align:right;color:{pct_color(r.get('RS_1M%'))}" data-val="{safe_data_val(r.get('RS_1M%'))}">{fmt_pct(r.get('RS_1M%'))}</td>
-                <td style="text-align:right;" data-val="{safe_data_val(r['거래대금비중%'], 0)}">{r['거래대금비중%']:.1f}%</td>
-                <td style="text-align:right;font-weight:700;" data-val="{safe_data_val(r['거래대금배수'], 0)}">{fmt_vol(r['거래대금배수'])}</td>
-                <td style="text-align:center;" data-val="{safe_data_val(r['상승비율%'], 0)}">{int(r['상승종목수'])}/{int(r['종목수'])} ({r['상승비율%']:.0f}%)</td>
-            </tr>"""
-        )
+    def make_sector_table_rows(sdf: pd.DataFrame, mode: str) -> list[str]:
+        rows_out = []
+        is_eq = (mode == "eq")
+        rank_col = "산술순위" if is_eq else "주도순위"
+        quad_col = "산술국면" if is_eq else "국면"
+        c_1d = "산술평균_1D%" if is_eq else "시총가중_1D%"
+        c_1w = "산술평균_1W%" if is_eq else "시총가중_1W%"
+        c_1m = "산술평균_1M%" if is_eq else "시총가중_1M%"
+        c_3m = "산술평균_3M%" if is_eq else "시총가중_3M%"
+        c_6m = "산술평균_6M%" if is_eq else "시총가중_6M%"
+        c_rs = "산술_RS_1M%" if is_eq else "RS_1M%"
+
+        for _, r in sdf.sort_values(rank_col, ascending=True).iterrows():
+            rows_out.append(
+                f"""<tr>
+                    <td style="text-align:center;font-weight:700;" data-val="{int(r[rank_col])}">{int(r[rank_col])}</td>
+                    <td style="text-align:center;" data-val="{safe_data_val(r.get('전일순위변동'), 0)}">{fmt_rank_delta(r.get('전일순위변동'))}</td>
+                    <td style="text-align:center;" data-val="{safe_data_val(r.get('주간순위변동'), 0)}">{fmt_rank_delta(r.get('주간순위변동'))}</td>
+                    <td data-str="{html.escape(str(r['업종구분']))}">{render_sector_trigger(r['업종구분'], for_email=False, bold=True)} {quad_badge_html(str(r[quad_col]))}</td>
+                    <td data-str="{html.escape(str(r['대장주']))}">{html.escape(str(r['대장주']))}</td>
+                    <td style="text-align:right;" data-val="{safe_data_val(r['합산시총_억'], 0)}">{fmt_marcap(r['합산시총_억'])}</td>
+                    <td style="text-align:right;color:{pct_color(r['시총증감_1D_억'])}" data-val="{safe_data_val(r['시총증감_1D_억'], 0)}">{fmt_marcap_delta(r['시총증감_1D_억'])}</td>
+                    <td style="text-align:right;font-weight:700;color:{pct_color(r[c_1d])}" data-val="{safe_data_val(r[c_1d])}">{fmt_pct(r[c_1d])}</td>
+                    <td style="text-align:right;font-weight:600;color:{pct_color(r[c_1w])}" data-val="{safe_data_val(r[c_1w])}">{fmt_pct(r[c_1w])}</td>
+                    <td style="text-align:right;color:{pct_color(r[c_1m])}" data-val="{safe_data_val(r[c_1m])}">{fmt_pct(r[c_1m])}</td>
+                    <td style="text-align:right;color:{pct_color(r[c_3m])}" data-val="{safe_data_val(r[c_3m])}">{fmt_pct(r[c_3m])}</td>
+                    <td style="text-align:right;color:{pct_color(r[c_6m])}" data-val="{safe_data_val(r[c_6m])}">{fmt_pct(r[c_6m])}</td>
+                    <td style="text-align:right;color:{pct_color(r.get(c_rs))}" data-val="{safe_data_val(r.get(c_rs))}">{fmt_pct(r.get(c_rs))}</td>
+                    <td style="text-align:right;" data-val="{safe_data_val(r['거래대금비중%'], 0)}">{r['거래대금비중%']:.1f}%</td>
+                    <td style="text-align:right;font-weight:700;" data-val="{safe_data_val(r['거래대금배수'], 0)}">{fmt_vol(r['거래대금배수'])}</td>
+                    <td style="text-align:center;" data-val="{safe_data_val(r['상승비율%'], 0)}">{int(r['상승종목수'])}/{int(r['종목수'])} ({r['상승비율%']:.0f}%)</td>
+                </tr>"""
+            )
+        return rows_out
+
+    sector_rows_w = make_sector_table_rows(sector_df, "w")
+    sector_rows_eq = make_sector_table_rows(sector_df, "eq")
 
     stock_rows = []
     for _, r in df.iterrows():
@@ -1410,7 +1451,7 @@ def build_full_html(
   </div>
 
   <div class="card">
-    <h2>3. 시장 그래픽 대시보드 (시총 히트맵 · 로테이션 4분면 · 순위 추이)</h2>
+    <h2>3. 시장 그래픽 대시보드 (시총 히트맵 · 주도 업종 순위 추이)</h2>
     <div class="chart-panel">
       <div class="chart-header">
         <span class="chart-title">① 업종·종목 시가총액 히트맵 (크기: 시가총액 / 색상: 등락률)</span>
@@ -1423,100 +1464,95 @@ def build_full_html(
       <div id="treemapChart" style="width:100%;height:500px;"></div>
     </div>
 
-    <div class="chart-grid">
-      <div class="chart-panel">
-        <div class="chart-header">
-          <span class="chart-title">② 주도 업종 로테이션 4분면 (X: 1M 추세 / Y: 1W 가속도 / 크기: 시총 / 색: 거래대금 유입)</span>
-        </div>
-        <div id="bubbleChart" style="width:100%;height:460px;"></div>
-        <details class="guide-details">
-          <summary>📖 4분면 로테이션 그래프 보는 법 &amp; 실전 투자 활용 아이디어</summary>
-          <div class="guide-grid">
-            <div class="guide-item">
-              <h4>1. 그래프 4가지 요소 읽는 법</h4>
-              <ul>
-                <li><strong>가로축(X, 1M)</strong>: 중기 추세. 우측(+)일수록 한 달간 자금이 꾸준히 유입된 강세 추세</li>
-                <li><strong>세로축(Y, 1W)</strong>: 단기 가속도. 위쪽(+)일수록 최근 1주일간 탄력이 붙은 상태</li>
-                <li><strong>버블 크기</strong>: 업종 합산 시가총액(체급). 클수록 시장 지수 영향력이 큼</li>
-                <li><strong>버블 색상</strong>: 20일 평균 대비 거래대금 유입 배수. <strong>진한 주황·빨강(1.5x+)</strong>일수록 시장 관심 집중</li>
-              </ul>
-            </div>
-            <div class="guide-item">
-              <h4>2. 4개 국면의 의미 (시계 방향 순환)</h4>
-              <ul>
-                <li><strong style="color:#b45309;">좌상단(순환매초기)</strong>: 중기 소외 후 단기 반등 시작. 차기 주도 업종 후보</li>
-                <li><strong style="color:#dc2626;">우상단(주도강세)</strong>: 중기 추세 + 단기 탄력이 모두 살아있는 현재 시장 주도 업종</li>
-                <li><strong style="color:#3730a3;">우하단(눌림목)</strong>: 중기 강세 업종의 단기 숨고르기 구간</li>
-                <li><strong style="color:#64748b;">좌하단(약세소외)</strong>: 추세·탄력 모두 부진. 바닥 확인 전 성급한 진입 주의</li>
-              </ul>
-            </div>
-            <div class="guide-item">
-              <h4>3. 실전 투자 활용 아이디어</h4>
-              <ul>
-                <li><strong>주도주 추세 추종(우상단)</strong>: 버블 클릭 → 업종 내 <strong>대장주</strong> 또는 <strong>외국인·기관 동반 순매수</strong> 종목 위주 대응 (단, MA20 이격 과열 시 추격 자제)</li>
-                <li><strong>눌림목 재진입(우하단)</strong>: 거래대금이 줄며(회색) 조정받는 주도 업종에서 <strong>MA20 이격 0~5% 이내 + 수급 유지 종목</strong> 선별 (대량 거래 하락은 고점 이탈 주의)</li>
-                <li><strong>순환매 선취매(좌상단)</strong>: 거래대금 유입이 <strong>1.5x 이상(빨강)</strong>으로 켜지면서 <strong>5-20일 골든크로스</strong>가 동시 발생한 업종을 우선 모니터링</li>
-              </ul>
-            </div>
-          </div>
-        </details>
+    <div class="chart-panel" style="margin-top:16px;">
+      <div class="chart-header">
+        <span class="chart-title">② 주도 업종 순위 추이</span>
+        <span class="bump-info" id="bumpRangeInfo"></span>
       </div>
-      <div class="chart-panel">
-        <div class="chart-header">
-          <span class="chart-title">③ 주도 업종 순위 추이</span>
-          <span class="bump-info" id="bumpRangeInfo"></span>
+      <div class="bump-toolbar">
+        <div class="mkt-tabs" id="bumpPresetTabs">
+          <button type="button" class="mkt-btn" onclick="setBumpPreset(5, this)">1주</button>
+          <button type="button" class="mkt-btn active" onclick="setBumpPreset(10, this)">2주(10일)</button>
+          <button type="button" class="mkt-btn" onclick="setBumpPreset(22, this)">1개월</button>
+          <button type="button" class="mkt-btn" onclick="setBumpPreset(65, this)">3개월</button>
+          <button type="button" class="mkt-btn" onclick="setBumpPreset(0, this)">전체</button>
         </div>
-        <div class="bump-toolbar">
-          <div class="mkt-tabs" id="bumpPresetTabs">
-            <button type="button" class="mkt-btn" onclick="setBumpPreset(5, this)">1주</button>
-            <button type="button" class="mkt-btn active" onclick="setBumpPreset(10, this)">2주(10일)</button>
-            <button type="button" class="mkt-btn" onclick="setBumpPreset(22, this)">1개월</button>
-            <button type="button" class="mkt-btn" onclick="setBumpPreset(65, this)">3개월</button>
-            <button type="button" class="mkt-btn" onclick="setBumpPreset(0, this)">전체</button>
-          </div>
-          <button type="button" class="btn-sm" id="bumpPrevBtn" onclick="shiftBumpWindow(-1)">◀ 이전</button>
-          <button type="button" class="btn-sm" id="bumpNextBtn" onclick="shiftBumpWindow(1)">다음 ▶</button>
-          <select id="bumpSectorMode" class="select-sm" onchange="renderBumpCurrent()">
-            <option value="end_top10">선택기간 종료일 TOP 10</option>
-            <option value="latest_top10">최신일 TOP 10 고정</option>
-          </select>
-          <div class="bump-date-range">
-            <input type="date" id="bumpStartDate">
-            <span>~</span>
-            <input type="date" id="bumpEndDate">
-            <button type="button" class="btn-sm primary" onclick="applyBumpCustomRange()">적용</button>
-          </div>
+        <button type="button" class="btn-sm" id="bumpPrevBtn" onclick="shiftBumpWindow(-1)">◀ 이전</button>
+        <button type="button" class="btn-sm" id="bumpNextBtn" onclick="shiftBumpWindow(1)">다음 ▶</button>
+        <select id="bumpSectorMode" class="select-sm" onchange="renderBumpCurrent()">
+          <option value="end_top10">선택기간 종료일 TOP 10</option>
+          <option value="latest_top10">최신일 TOP 10 고정</option>
+        </select>
+        <div class="bump-date-range">
+          <input type="date" id="bumpStartDate">
+          <span>~</span>
+          <input type="date" id="bumpEndDate">
+          <button type="button" class="btn-sm primary" onclick="applyBumpCustomRange()">적용</button>
         </div>
-        <div id="bumpChart" style="width:100%;height:410px;"></div>
       </div>
+      <div id="bumpChart" style="width:100%;height:420px;"></div>
     </div>
   </div>
 
   <div class="card">
-    <h2>4. 전체 업종별 주도력·시총·관심도 분석 (헤더 클릭 시 정렬)</h2>
-    <table id="sectorTable">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+      <h2 style="margin:0;">4. 전체 업종별 주도력·시총·관심도 분석 (헤더 클릭 시 정렬)</h2>
+      <div class="mkt-tabs" id="sectorWeightTabs">
+        <button type="button" class="mkt-btn active" onclick="setSectorTableMode('w', this)">시총가중 (대형자금 기준)</button>
+        <button type="button" class="mkt-btn" onclick="setSectorTableMode('eq', this)">산술평균 (종목 동일가중)</button>
+      </div>
+    </div>
+    <div class="sub-note" id="sectorModeNote" style="margin-top:0;">현재 보기: <strong>시총가중</strong> — 대형주·실제 자금 유입 반영 (산술평균 전환 시 중소형주 포함 업종 체감 수익률 확인 가능)</div>
+
+    <table id="sectorTableW">
       <thead>
         <tr>
-          <th onclick="sortTableById('sectorTable', 0, false)">순위 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 1, false)">전일비 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 2, false)">주간비 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 3, true)">업종 / 국면 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 4, true)">대장주 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 5, false)">합산시총 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 6, false)">시총증감(1D) ⇅</th>
-          <th onclick="sortTableById('sectorTable', 7, false)">가중 1D ⇅</th>
-          <th onclick="sortTableById('sectorTable', 8, false)">가중 1W ⇅</th>
-          <th onclick="sortTableById('sectorTable', 9, false)">가중 1M ⇅</th>
-          <th onclick="sortTableById('sectorTable', 10, false)">평균 3M ⇅</th>
-          <th onclick="sortTableById('sectorTable', 11, false)">평균 6M ⇅</th>
-          <th onclick="sortTableById('sectorTable', 12, false)">RS(1M) ⇅</th>
-          <th onclick="sortTableById('sectorTable', 13, false)">거래대금비중 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 14, false)">유입배수 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 15, false)">상승확산 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 0, false)">순위 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 1, false)">전일비 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 2, false)">주간비 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 3, true)">업종 / 국면 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 4, true)">대장주 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 5, false)">합산시총 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 6, false)">시총증감(1D) ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 7, false)">가중 1D ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 8, false)">가중 1W ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 9, false)">가중 1M ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 10, false)">가중 3M ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 11, false)">가중 6M ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 12, false)">RS(1M) ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 13, false)">거래대금비중 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 14, false)">유입배수 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 15, false)">상승확산 ⇅</th>
         </tr>
       </thead>
       <tbody>
-        {"".join(sector_rows)}
+        {"".join(sector_rows_w)}
+      </tbody>
+    </table>
+
+    <table id="sectorTableEq" style="display:none;">
+      <thead>
+        <tr>
+          <th onclick="sortTableById('sectorTableEq', 0, false)">산술순위 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 1, false)">전일비 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 2, false)">주간비 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 3, true)">업종 / 국면 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 4, true)">대장주 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 5, false)">합산시총 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 6, false)">시총증감(1D) ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 7, false)">평균 1D ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 8, false)">평균 1W ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 9, false)">평균 1M ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 10, false)">평균 3M ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 11, false)">평균 6M ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 12, false)">평균RS(1M) ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 13, false)">거래대금비중 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 14, false)">유입배수 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 15, false)">상승확산 ⇅</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(sector_rows_eq)}
       </tbody>
     </table>
     <details class="guide-details" open>
@@ -1671,51 +1707,7 @@ function updateTreemap(mode, btn) {{
   renderTreemap(mode);
 }}
 
-function renderBubble() {{
-  const b = CHART_DATA.bubble;
-  const trace = {{
-    type: "scatter",
-    mode: "markers+text",
-    x: b.x,
-    y: b.y,
-    text: b.labels,
-    textposition: "top center",
-    textfont: {{ size: 11, color: "#1e293b" }},
-    hovertext: b.hover,
-    hoverinfo: "text",
-    marker: {{
-      size: b.sizes,
-      color: b.colors,
-      colorscale: [[0, "#94a3b8"], [0.5, "#f59e0b"], [1, "#dc2626"]],
-      cmin: 0.6,
-      cmax: 2.2,
-      opacity: 0.85,
-      line: {{ width: 1.2, color: "#1b365d" }},
-      colorbar: {{ title: "거래대금<br>유입(x)", thickness: 12 }}
-    }}
-  }};
-  Plotly.newPlot("bubbleChart", [trace], {{
-    margin: {{ t: 24, l: 50, r: 20, b: 45 }},
-    xaxis: {{ title: "중기 추세 (시총가중 1M %)", zeroline: true, zerolinecolor: "#94a3b8", zerolinewidth: 1.5 }},
-    yaxis: {{ title: "단기 가속도 (시총가중 1W %)", zeroline: true, zerolinecolor: "#94a3b8", zerolinewidth: 1.5 }},
-    annotations: [
-      {{ xref: "paper", yref: "paper", x: 0.98, y: 0.98, text: "주도강세", showarrow: false, font: {{ color: "#dc2626", size: 12 }} }},
-      {{ xref: "paper", yref: "paper", x: 0.02, y: 0.98, text: "순환매초기", showarrow: false, font: {{ color: "#b45309", size: 12 }} }},
-      {{ xref: "paper", yref: "paper", x: 0.98, y: 0.02, text: "눌림목", showarrow: false, font: {{ color: "#3730a3", size: 12 }} }},
-      {{ xref: "paper", yref: "paper", x: 0.02, y: 0.02, text: "약세소외", showarrow: false, font: {{ color: "#64748b", size: 12 }} }}
-    ]
-  }}, {{ responsive: true, displayModeBar: false }});
-  const bubbleEl = document.getElementById("bubbleChart");
-  if (bubbleEl && bubbleEl.on) {{
-    bubbleEl.on("plotly_click", function(ev) {{
-      if (ev && ev.points && ev.points.length > 0 && ev.points[0].text) {{
-        openSectorModal(ev.points[0].text);
-      }}
-    }});
-  }}
-}}
-
-// ③ 주도 업종 순위 추이 (기간 프리셋 · 이전/다음 이동 · 직접 기간 지정 + 최근 일자 X축 보장)
+// ② 주도 업종 순위 추이 (기간 프리셋 · 이전/다음 이동 · 직접 기간 지정 + 최근 일자 X축 보장)
 const BUMP_ALL_DATES = CHART_DATA.bump.dates || [];
 let bumpStartIdx = Math.max(0, BUMP_ALL_DATES.length - 10);
 let bumpEndIdx = Math.max(0, BUMP_ALL_DATES.length - 1);
@@ -1868,8 +1860,33 @@ function renderBumpCurrent() {{
 }}
 
 renderTreemap("1d");
-renderBubble();
 initBumpControls();
+
+function setSummarySectorMode(mode) {{
+  const isEq = (mode === "eq");
+  document.getElementById("topSecBodyW").style.display = isEq ? "none" : "";
+  document.getElementById("topSecBodyEq").style.display = isEq ? "" : "none";
+  document.getElementById("botSecBodyW").style.display = isEq ? "none" : "";
+  document.getElementById("botSecBodyEq").style.display = isEq ? "" : "none";
+  document.getElementById("topSecTitle").innerText = isEq ? "▲ 강세 업종 TOP 7 (산술평균 1D)" : "▲ 강세 업종 TOP 7 (시총가중 1D)";
+  document.getElementById("botSecTitle").innerText = isEq ? "▼ 약세 업종 TOP 7 (산술평균 1D)" : "▼ 약세 업종 TOP 7 (시총가중 1D)";
+  document.querySelectorAll(".sum-col-1d").forEach(el => el.innerText = isEq ? "평균 1D" : "가중 1D");
+  document.querySelectorAll(".sum-col-1w").forEach(el => el.innerText = isEq ? "평균 1W" : "가중 1W");
+  document.querySelectorAll(".sum-sec-tabs .mkt-btn").forEach(b => {{
+    b.classList.toggle("active", b.dataset.mode === mode);
+  }});
+}}
+
+function setSectorTableMode(mode, btn) {{
+  const isEq = (mode === "eq");
+  document.querySelectorAll("#sectorWeightTabs .mkt-btn").forEach(b => b.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  document.getElementById("sectorTableW").style.display = isEq ? "none" : "";
+  document.getElementById("sectorTableEq").style.display = isEq ? "" : "none";
+  document.getElementById("sectorModeNote").innerHTML = isEq
+    ? "현재 보기: <strong>산술평균 (종목 동일가중)</strong> — 업종 내 중소형주까지 동일 비중으로 반영한 체감 수익률"
+    : "현재 보기: <strong>시총가중</strong> — 대형주·실제 자금 유입 반영 (산술평균 전환 시 중소형주 포함 업종 체감 수익률 확인 가능)";
+}}
 
 let currentMarket = "ALL";
 
@@ -2058,7 +2075,7 @@ def build_email_html(summary: dict, indices_list: list[dict], market_date: str, 
       {leading_email_block}
       {gc_email_block}
       {summary_email_block}
-      <p style="font-size:12px;color:#9ca3af;margin-top:24px;">※ 첨부된 HTML 파일 또는 상단 링크({SITE_BASE_URL})에서 시총 히트맵, 로테이션 4분면, 순위 추이(기간 선택) 차트와 외국인/기관 수급 정렬을 이용할 수 있습니다.</p>
+      <p style="font-size:12px;color:#9ca3af;margin-top:24px;">※ 첨부된 HTML 파일 또는 상단 링크({SITE_BASE_URL})에서 시총 히트맵, 순위 추이(기간 선택), 시총가중/산술평균 전환 분석과 외국인/기관 수급 정렬을 이용할 수 있습니다.</p>
     </div></body></html>"""
 
 
@@ -2162,6 +2179,14 @@ def main():
         w_1d = weighted_return(grp, "1D%")
         w_1w = weighted_return(grp, "1W%")
         w_1m = weighted_return(grp, "1M%")
+        w_3m = weighted_return(grp, "3M%")
+        w_6m = weighted_return(grp, "6M%")
+
+        eq_1d = equal_return(grp, "1D%")
+        eq_1w = equal_return(grp, "1W%")
+        eq_1m = equal_return(grp, "1M%")
+        eq_3m = equal_return(grp, "3M%")
+        eq_6m = equal_return(grp, "6M%")
 
         tv_sum = round(float(grp["거래대금_억"].fillna(0.0).sum()), 1)
         tv_avg_sum = round(float(grp["평균거래대금_억"].fillna(0.0).sum()), 1)
@@ -2173,8 +2198,11 @@ def main():
         breadth = round((up_cnt / len(valid_1d)) * 100.0, 1) if len(valid_1d) > 0 else 0.0
 
         rs_1m = round(w_1m - kospi_1m, 2) if (w_1m is not None and kospi_1m is not None) else None
+        rs_1m_eq = round(eq_1m - kospi_1m, 2) if (eq_1m is not None and kospi_1m is not None) else None
         score = calc_momentum_score(w_1d, w_1w, w_1m, tv_ratio)
+        score_eq = calc_momentum_score(eq_1d, eq_1w, eq_1m, tv_ratio)
         quad = classify_quadrant(w_1m, w_1w)
+        quad_eq = classify_quadrant(eq_1m, eq_1w)
 
         sector_records.append({
             "업종구분": sec,
@@ -2184,21 +2212,30 @@ def main():
             "시총가중_1D%": w_1d,
             "시총가중_1W%": w_1w,
             "시총가중_1M%": w_1m,
+            "시총가중_3M%": w_3m,
+            "시총가중_6M%": w_6m,
+            "산술평균_1D%": eq_1d,
+            "산술평균_1W%": eq_1w,
+            "산술평균_1M%": eq_1m,
+            "산술평균_3M%": eq_3m,
+            "산술평균_6M%": eq_6m,
             "대장주_1D%": leader_1d,
-            "업종평균_3M%": grp["3M%"].mean(),
-            "업종평균_6M%": grp["6M%"].mean(),
             "RS_1M%": rs_1m,
+            "산술_RS_1M%": rs_1m_eq,
             "거래대금_억": tv_sum,
             "거래대금배수": tv_ratio,
             "상승종목수": up_cnt,
             "종목수": tot_cnt,
             "상승비율%": breadth,
             "주도점수": score,
+            "산술점수": score_eq,
             "국면": quad,
+            "산술국면": quad_eq,
         })
 
     sector_df = pd.DataFrame(sector_records).sort_values("주도점수", ascending=False).reset_index(drop=True)
     sector_df["주도순위"] = sector_df.index + 1
+    sector_df["산술순위"] = sector_df["산술점수"].rank(ascending=False, method="first").astype(int)
 
     total_tv = sector_df["거래대금_억"].sum()
     sector_df["거래대금비중%"] = (

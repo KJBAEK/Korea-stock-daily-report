@@ -403,6 +403,13 @@ def weighted_return(grp: pd.DataFrame, col: str) -> float | None:
     return round(float(sub[col].mean()), 2)
 
 
+def equal_return(grp: pd.DataFrame, col: str) -> float | None:
+    sub = grp.dropna(subset=[col])
+    if sub.empty:
+        return None
+    return round(float(sub[col].mean()), 2)
+
+
 def calc_marcap_delta(grp: pd.DataFrame, ret_col: str) -> float:
     total_delta = 0.0
     for _, r in grp.iterrows():
@@ -609,41 +616,74 @@ def build_treemap_payload(df: pd.DataFrame, sector_df: pd.DataFrame, unit_ko: st
 
 
 def render_top_bot_sectors_html(sector_df: pd.DataFrame, unit_ko: str, for_email: bool = False) -> str:
-    top_sec = sector_df.sort_values("시총가중수익률%", ascending=False).head(5)
-    bot_sec = sector_df.sort_values("시총가중수익률%", ascending=True).head(5)
+    top_sec = sector_df.sort_values("시총가중수익률%", ascending=False).head(7)
+    bot_sec = sector_df.sort_values("시총가중수익률%", ascending=True).head(7)
+    top_sec_eq = sector_df.sort_values("산술평균수익률%", ascending=False).head(7)
+    bot_sec_eq = sector_df.sort_values("산술평균수익률%", ascending=True).head(7)
 
-    def make_rows(sub):
+    def make_rows(sub, ret_col: str = "시총가중수익률%"):
         return "".join(
             f"<tr>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{render_sector_trigger(r['업종구분'], for_email)}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;'>{html.escape(str(r['대장주']))}</td>"
-            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;color:{pct_color(r['시총가중수익률%'])};'>{fmt_pct(r['시총가중수익률%'])}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;color:{pct_color(r[ret_col])};'>{fmt_pct(r[ret_col])}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:right;color:{pct_color(r['시총증감_억'])};'>{fmt_marcap_delta(r['시총증감_억'])}</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e5e7eb;text-align:center;'>{int(r['상승종목수'])}/{int(r['종목수'])}</td>"
             f"</tr>"
             for _, r in sub.iterrows()
         )
 
+    if for_email:
+        top_box = f"""
+        <div class="summary-box">
+          <h3 style="color:#dc2626;margin:0 0 10px 0;font-size:15px;">▲ {unit_ko} 강세 업종 TOP 7 (시총가중 기준)</h3>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th style="padding:7px 8px;text-align:right;">{unit_ko} 수익률</th><th style="padding:7px 8px;text-align:right;">시총증감</th><th style="padding:7px 8px;text-align:center;">상승확산</th></tr></thead>
+            <tbody>{make_rows(top_sec)}</tbody>
+          </table>
+        </div>"""
+
+        bot_box = f"""
+        <div class="summary-box">
+          <h3 style="color:#2563eb;margin:0 0 10px 0;font-size:15px;">▼ {unit_ko} 약세 업종 TOP 7 (시총가중 기준)</h3>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th style="padding:7px 8px;text-align:right;">{unit_ko} 수익률</th><th style="padding:7px 8px;text-align:right;">시총증감</th><th style="padding:7px 8px;text-align:center;">상승확산</th></tr></thead>
+            <tbody>{make_rows(bot_sec)}</tbody>
+          </table>
+        </div>"""
+        return f"<div style='margin-top:16px;'>{top_box}</div><div style='margin-top:16px;'>{bot_box}</div>"
+
     top_box = f"""
     <div class="summary-box">
-      <h3 style="color:#dc2626;margin:0 0 10px 0;font-size:15px;">▲ {unit_ko} 강세 업종 TOP 5 (시총가중 기준)</h3>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+        <h3 id="topSecTitle" style="color:#dc2626;margin:0;font-size:15px;">▲ {unit_ko} 강세 업종 TOP 7 (시총가중)</h3>
+        <div class="mkt-tabs sum-sec-tabs">
+          <button type="button" class="mkt-btn active" data-mode="w" onclick="setSummarySectorMode('w')">시총가중</button>
+          <button type="button" class="mkt-btn" data-mode="eq" onclick="setSummarySectorMode('eq')">산술평균</button>
+        </div>
+      </div>
       <table style="width:100%;border-collapse:collapse;font-size:13px;">
-        <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th style="padding:7px 8px;text-align:right;">{unit_ko} 수익률</th><th style="padding:7px 8px;text-align:right;">시총증감</th><th style="padding:7px 8px;text-align:center;">상승확산</th></tr></thead>
-        <tbody>{make_rows(top_sec)}</tbody>
+        <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th class="sum-col-ret" style="padding:7px 8px;text-align:right;">가중 {unit_ko}</th><th style="padding:7px 8px;text-align:right;">시총증감</th><th style="padding:7px 8px;text-align:center;">상승확산</th></tr></thead>
+        <tbody id="topSecBodyW">{make_rows(top_sec, "시총가중수익률%")}</tbody>
+        <tbody id="topSecBodyEq" style="display:none;">{make_rows(top_sec_eq, "산술평균수익률%")}</tbody>
       </table>
     </div>"""
 
     bot_box = f"""
     <div class="summary-box">
-      <h3 style="color:#2563eb;margin:0 0 10px 0;font-size:15px;">▼ {unit_ko} 약세 업종 TOP 5 (시총가중 기준)</h3>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+        <h3 id="botSecTitle" style="color:#2563eb;margin:0;font-size:15px;">▼ {unit_ko} 약세 업종 TOP 7 (시총가중)</h3>
+        <div class="mkt-tabs sum-sec-tabs">
+          <button type="button" class="mkt-btn active" data-mode="w" onclick="setSummarySectorMode('w')">시총가중</button>
+          <button type="button" class="mkt-btn" data-mode="eq" onclick="setSummarySectorMode('eq')">산술평균</button>
+        </div>
+      </div>
       <table style="width:100%;border-collapse:collapse;font-size:13px;">
-        <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th style="padding:7px 8px;text-align:right;">{unit_ko} 수익률</th><th style="padding:7px 8px;text-align:right;">시총증감</th><th style="padding:7px 8px;text-align:center;">상승확산</th></tr></thead>
-        <tbody>{make_rows(bot_sec)}</tbody>
+        <thead><tr style="background:#f1f5f9;"><th style="padding:7px 8px;text-align:left;">업종</th><th style="padding:7px 8px;text-align:left;">대장주</th><th class="sum-col-ret" style="padding:7px 8px;text-align:right;">가중 {unit_ko}</th><th style="padding:7px 8px;text-align:right;">시총증감</th><th style="padding:7px 8px;text-align:center;">상승확산</th></tr></thead>
+        <tbody id="botSecBodyW">{make_rows(bot_sec, "시총가중수익률%")}</tbody>
+        <tbody id="botSecBodyEq" style="display:none;">{make_rows(bot_sec_eq, "산술평균수익률%")}</tbody>
       </table>
     </div>"""
-
-    if for_email:
-        return f"<div style='margin-top:16px;'>{top_box}</div><div style='margin-top:16px;'>{bot_box}</div>"
     return f"<div class='summary-grid'>{top_box}{bot_box}</div>"
 
 
@@ -782,23 +822,34 @@ def build_periodic_html(
     unique_df = df.drop_duplicates(subset=["종목코드"])
     rankings_html = render_stock_rankings_html(unique_df, unit_ko, for_email=False)
 
-    sector_rows = []
-    for _, r in sector_df.iterrows():
-        sector_rows.append(
-            f"""<tr>
-                <td style="text-align:center;font-weight:700;" data-val="{int(r['주도순위'])}">{int(r['주도순위'])}</td>
-                <td data-str="{html.escape(str(r['업종구분']))}">{render_sector_trigger(r['업종구분'], False)} {quad_badge_html(str(r['국면']))}</td>
-                <td data-str="{html.escape(str(r['대장주']))}">{html.escape(str(r['대장주']))}</td>
-                <td style="text-align:right;" data-val="{safe_data_val(r['합산시총_억'], 0)}">{fmt_marcap(r['합산시총_억'])}</td>
-                <td style="text-align:right;color:{pct_color(r['시총증감_억'])}" data-val="{safe_data_val(r['시총증감_억'], 0)}">{fmt_marcap_delta(r['시총증감_억'])}</td>
-                <td style="text-align:right;font-weight:700;color:{pct_color(r['시총가중수익률%'])}" data-val="{safe_data_val(r['시총가중수익률%'])}">{fmt_pct(r['시총가중수익률%'])}</td>
-                <td style="text-align:right;color:{pct_color(r['보조가중수익률%'])}" data-val="{safe_data_val(r['보조가중수익률%'])}">{fmt_pct(r['보조가중수익률%'])}</td>
-                <td style="text-align:right;color:{pct_color(r.get('RS%'))}" data-val="{safe_data_val(r.get('RS%'))}">{fmt_pct(r.get('RS%'))}</td>
-                <td style="text-align:right;" data-val="{safe_data_val(r['거래대금비중%'], 0)}">{r['거래대금비중%']:.1f}%</td>
-                <td style="text-align:right;font-weight:700;" data-val="{safe_data_val(r['거래대금배수'], 0)}">{fmt_vol(r['거래대금배수'])}</td>
-                <td style="text-align:center;" data-val="{safe_data_val(r['상승비율%'], 0)}">{int(r['상승종목수'])}/{int(r['종목수'])} ({r['상승비율%']:.0f}%)</td>
-            </tr>"""
-        )
+    def make_p_sector_rows(sdf: pd.DataFrame, m: str) -> list[str]:
+        is_eq = (m == "eq")
+        rk_c = "산술순위" if is_eq else "주도순위"
+        qd_c = "산술국면" if is_eq else "국면"
+        rm_c = "산술평균수익률%" if is_eq else "시총가중수익률%"
+        ra_c = "보조산술수익률%" if is_eq else "보조가중수익률%"
+        rs_c = "산술_RS%" if is_eq else "RS%"
+        out = []
+        for _, r in sdf.sort_values(rk_c, ascending=True).iterrows():
+            out.append(
+                f"""<tr>
+                    <td style="text-align:center;font-weight:700;" data-val="{int(r[rk_c])}">{int(r[rk_c])}</td>
+                    <td data-str="{html.escape(str(r['업종구분']))}">{render_sector_trigger(r['업종구분'], False)} {quad_badge_html(str(r[qd_c]))}</td>
+                    <td data-str="{html.escape(str(r['대장주']))}">{html.escape(str(r['대장주']))}</td>
+                    <td style="text-align:right;" data-val="{safe_data_val(r['합산시총_억'], 0)}">{fmt_marcap(r['합산시총_억'])}</td>
+                    <td style="text-align:right;color:{pct_color(r['시총증감_억'])}" data-val="{safe_data_val(r['시총증감_억'], 0)}">{fmt_marcap_delta(r['시총증감_억'])}</td>
+                    <td style="text-align:right;font-weight:700;color:{pct_color(r[rm_c])}" data-val="{safe_data_val(r[rm_c])}">{fmt_pct(r[rm_c])}</td>
+                    <td style="text-align:right;color:{pct_color(r[ra_c])}" data-val="{safe_data_val(r[ra_c])}">{fmt_pct(r[ra_c])}</td>
+                    <td style="text-align:right;color:{pct_color(r.get(rs_c))}" data-val="{safe_data_val(r.get(rs_c))}">{fmt_pct(r.get(rs_c))}</td>
+                    <td style="text-align:right;" data-val="{safe_data_val(r['거래대금비중%'], 0)}">{r['거래대금비중%']:.1f}%</td>
+                    <td style="text-align:right;font-weight:700;" data-val="{safe_data_val(r['거래대금배수'], 0)}">{fmt_vol(r['거래대금배수'])}</td>
+                    <td style="text-align:center;" data-val="{safe_data_val(r['상승비율%'], 0)}">{int(r['상승종목수'])}/{int(r['종목수'])} ({r['상승비율%']:.0f}%)</td>
+                </tr>"""
+            )
+        return out
+
+    sector_rows_w = make_p_sector_rows(sector_df, "w")
+    sector_rows_eq = make_p_sector_rows(sector_df, "eq")
 
     payload_json = json.dumps(payload, ensure_ascii=False)
     header_bg = "#1e3a5f" if mode == "weekly" else "#312e81"
@@ -838,6 +889,10 @@ def build_periodic_html(
   .mkt-kosdaq {{ background: #dcfce7; color: #15803d; }}
   .mkt-etc {{ background: #e5e7eb; color: #4b5563; }}
   .nav-link {{ display: inline-block; margin-top: 10px; color: #93c5fd; font-size: 13px; }}
+  .mkt-tabs {{ display: inline-flex; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; }}
+  .mkt-btn {{ border: none; background: #fff; color: #334155; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; }}
+  .mkt-btn + .mkt-btn {{ border-left: 1px solid #cbd5e1; }}
+  .mkt-btn.active {{ background: {header_bg}; color: #fff; }}
   .modal-backdrop {{ display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.58); z-index: 9999; align-items: center; justify-content: center; padding: 18px; }}
   .modal-backdrop.open {{ display: flex; }}
   .modal-box {{ background: #fff; border-radius: 12px; width: 100%; max-width: 1180px; max-height: 85vh; display: flex; flex-direction: column; box-shadow: 0 20px 50px rgba(0,0,0,0.25); overflow: hidden; }}
@@ -858,7 +913,7 @@ def build_periodic_html(
   </div>
 
   <div class="card">
-    <h2>1. {unit_ko} 강세 · 약세 업종 TOP 5</h2>
+    <h2>1. {unit_ko} 강세 · 약세 업종 TOP 7</h2>
     <div class="sub-note">업종명을 클릭하면 해당 업종 소속 종목의 {unit_ko} 성과를 팝업으로 확인할 수 있습니다.</div>
     {top_bot_html}
   </div>
@@ -874,25 +929,54 @@ def build_periodic_html(
   </div>
 
   <div class="card">
-    <h2>4. 전체 업종별 {unit_ko} 주도력 · 시총 · 관심도 분석 (헤더 클릭 시 정렬)</h2>
-    <table id="sectorTable">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+      <h2 style="margin:0;">4. 전체 업종별 {unit_ko} 주도력 · 시총 · 관심도 분석 (헤더 클릭 시 정렬)</h2>
+      <div class="mkt-tabs" id="sectorWeightTabs">
+        <button type="button" class="mkt-btn active" onclick="setSectorTableMode('w', this)">시총가중 (대형자금 기준)</button>
+        <button type="button" class="mkt-btn" onclick="setSectorTableMode('eq', this)">산술평균 (종목 동일가중)</button>
+      </div>
+    </div>
+    <div class="sub-note" id="sectorModeNote" style="margin-top:0;">현재 보기: <strong>시총가중</strong> — 대형주·실제 자금 유입 반영 (산술평균 전환 시 중소형주 포함 업종 체감 수익률 확인 가능)</div>
+
+    <table id="sectorTableW">
       <thead>
         <tr>
-          <th onclick="sortTableById('sectorTable', 0, false)">순위 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 1, true)">업종 / 국면 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 2, true)">대장주 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 3, false)">합산시총 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 4, false)">{unit_ko} 시총증감 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 5, false)">가중 {unit_ko} ⇅</th>
-          <th onclick="sortTableById('sectorTable', 6, false)">가중 {aux_label} ⇅</th>
-          <th onclick="sortTableById('sectorTable', 7, false)">RS(코스피비) ⇅</th>
-          <th onclick="sortTableById('sectorTable', 8, false)">거래대금비중 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 9, false)">유입배수 ⇅</th>
-          <th onclick="sortTableById('sectorTable', 10, false)">상승확산 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 0, false)">순위 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 1, true)">업종 / 국면 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 2, true)">대장주 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 3, false)">합산시총 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 4, false)">{unit_ko} 시총증감 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 5, false)">가중 {unit_ko} ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 6, false)">가중 {aux_label} ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 7, false)">RS(코스피비) ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 8, false)">거래대금비중 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 9, false)">유입배수 ⇅</th>
+          <th onclick="sortTableById('sectorTableW', 10, false)">상승확산 ⇅</th>
         </tr>
       </thead>
       <tbody>
-        {"".join(sector_rows)}
+        {"".join(sector_rows_w)}
+      </tbody>
+    </table>
+
+    <table id="sectorTableEq" style="display:none;">
+      <thead>
+        <tr>
+          <th onclick="sortTableById('sectorTableEq', 0, false)">산술순위 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 1, true)">업종 / 국면 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 2, true)">대장주 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 3, false)">합산시총 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 4, false)">{unit_ko} 시총증감 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 5, false)">평균 {unit_ko} ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 6, false)">평균 {aux_label} ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 7, false)">평균RS(코스피비) ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 8, false)">거래대금비중 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 9, false)">유입배수 ⇅</th>
+          <th onclick="sortTableById('sectorTableEq', 10, false)">상승확산 ⇅</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(sector_rows_eq)}
       </tbody>
     </table>
   </div>
@@ -1011,6 +1095,31 @@ function openSectorModal(secName) {{
 function closeSectorModal() {{
   document.getElementById("sectorModal").classList.remove("open");
   document.body.style.overflow = "";
+}}
+
+function setSummarySectorMode(mode) {{
+  const isEq = (mode === "eq");
+  document.getElementById("topSecBodyW").style.display = isEq ? "none" : "";
+  document.getElementById("topSecBodyEq").style.display = isEq ? "" : "none";
+  document.getElementById("botSecBodyW").style.display = isEq ? "none" : "";
+  document.getElementById("botSecBodyEq").style.display = isEq ? "" : "none";
+  document.getElementById("topSecTitle").innerText = isEq ? "▲ {unit_ko} 강세 업종 TOP 7 (산술평균)" : "▲ {unit_ko} 강세 업종 TOP 7 (시총가중)";
+  document.getElementById("botSecTitle").innerText = isEq ? "▼ {unit_ko} 약세 업종 TOP 7 (산술평균)" : "▼ {unit_ko} 약세 업종 TOP 7 (시총가중)";
+  document.querySelectorAll(".sum-col-ret").forEach(el => el.innerText = isEq ? "평균 {unit_ko}" : "가중 {unit_ko}");
+  document.querySelectorAll(".sum-sec-tabs .mkt-btn").forEach(b => {{
+    b.classList.toggle("active", b.dataset.mode === mode);
+  }});
+}}
+
+function setSectorTableMode(mode, btn) {{
+  const isEq = (mode === "eq");
+  document.querySelectorAll("#sectorWeightTabs .mkt-btn").forEach(b => b.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  document.getElementById("sectorTableW").style.display = isEq ? "none" : "";
+  document.getElementById("sectorTableEq").style.display = isEq ? "" : "none";
+  document.getElementById("sectorModeNote").innerHTML = isEq
+    ? "현재 보기: <strong>산술평균 (종목 동일가중)</strong> — 업종 내 중소형주까지 동일 비중으로 반영한 체감 수익률"
+    : "현재 보기: <strong>시총가중</strong> — 대형주·실제 자금 유입 반영 (산술평균 전환 시 중소형주 포함 업종 체감 수익률 확인 가능)";
 }}
 
 document.addEventListener("keydown", e => {{ if (e.key === "Escape") closeSectorModal(); }});
@@ -1234,6 +1343,8 @@ def run_periodic_report(mode: str):
         delta_marcap = calc_marcap_delta(grp, "기간수익률%")
         w_main = weighted_return(grp, "기간수익률%")
         w_aux = weighted_return(grp, "보조수익률%")
+        eq_main = equal_return(grp, "기간수익률%")
+        eq_aux = equal_return(grp, "보조수익률%")
 
         tv_sum = round(float(grp["기간거래대금_억"].fillna(0.0).sum()), 1)
         tv_avg_sum = float(grp["일평균거래대금_억"].fillna(0.0).sum())
@@ -1246,8 +1357,11 @@ def run_periodic_report(mode: str):
         breadth = round((up_cnt / len(valid)) * 100.0, 1) if len(valid) > 0 else 0.0
 
         rs = round(w_main - kospi_ret, 2) if (w_main is not None and kospi_ret is not None) else None
+        rs_eq = round(eq_main - kospi_ret, 2) if (eq_main is not None and kospi_ret is not None) else None
         score = calc_period_score(w_main, w_aux, tv_ratio, breadth)
+        score_eq = calc_period_score(eq_main, eq_aux, tv_ratio, breadth)
         quad = classify_quadrant(w_aux, w_main)
+        quad_eq = classify_quadrant(eq_aux, eq_main)
 
         sector_records.append({
             "업종구분": sec,
@@ -1256,18 +1370,24 @@ def run_periodic_report(mode: str):
             "시총증감_억": delta_marcap,
             "시총가중수익률%": w_main,
             "보조가중수익률%": w_aux,
+            "산술평균수익률%": eq_main,
+            "보조산술수익률%": eq_aux,
             "RS%": rs,
+            "산술_RS%": rs_eq,
             "기간거래대금_억": tv_sum,
             "거래대금배수": tv_ratio,
             "상승종목수": up_cnt,
             "종목수": tot_cnt,
             "상승비율%": breadth,
             "주도점수": score,
+            "산술점수": score_eq,
             "국면": quad,
+            "산술국면": quad_eq,
         })
 
     sector_df = pd.DataFrame(sector_records).sort_values("주도점수", ascending=False).reset_index(drop=True)
     sector_df["주도순위"] = sector_df.index + 1
+    sector_df["산술순위"] = sector_df["산술점수"].rank(ascending=False, method="first").astype(int)
 
     total_tv = sector_df["기간거래대금_억"].sum()
     sector_df["거래대금비중%"] = (
